@@ -27,7 +27,7 @@ fn schedule_of(open: &OpenMap) -> Vec<ConceptSchedule> {
 }
 
 /// A length of time for people: "5 min", "3 h", "4 days".
-fn span(millis: Millis) -> String {
+pub(super) fn span(millis: Millis) -> String {
     let minutes = millis / 60_000;
     if minutes < 1 {
         "under a minute".to_string()

@@ -29,6 +29,7 @@ mod detail;
 mod due;
 mod files;
 mod generate;
+mod history;
 mod review;
 mod settings;
 

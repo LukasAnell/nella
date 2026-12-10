@@ -62,6 +62,7 @@ A review has three steps:
 3. **Rate** the review as Again, Hard, Good or Easy. nella suggests one from your marks: any ✗ or ⚠ gives Again, otherwise any ~ gives Hard, otherwise Good. Change it if you like, then **Save review**.
 
 Each saved review is kept with your answer and marks.
+**History** in the panel lists the past reviews of the concept, newest first, with each rating, answer and mark.
 nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time, and never sooner than a day after the last one.
 The panel shows when the concept is due and about how likely you are to recall it now.
 Reviews are saved in the database but not in the JSON export, so an exported map does not carry its review history.

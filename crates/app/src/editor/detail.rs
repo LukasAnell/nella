@@ -244,6 +244,11 @@ impl Editor {
         let frozen = generating || locked;
         // When it is due and how well it is remembered.
         let schedule = self.schedule_note(open, detail.node);
+        // The schedule cache holds a card for every concept that has reviews.
+        let reviewed = open
+            .cards
+            .as_ref()
+            .is_some_and(|cards| cards.contains_key(&detail.node));
 
         let points = detail.points.iter().enumerate().map(|(i, p)| {
             let id = p.id;
@@ -292,19 +297,34 @@ impl Editor {
                                 .child(SharedString::from(node.title.clone())),
                         )
                         .child(
-                            Button::new("review")
-                                .small()
-                                .label("Review")
-                                .tooltip(if detail.points.is_empty() {
-                                    "Add key points first: a review is graded against them"
-                                } else {
-                                    "Explain this concept from memory and grade yourself"
-                                })
-                                .disabled(detail.points.is_empty())
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.start_review(window, cx)
-                                    }),
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("history")
+                                        .ghost()
+                                        .small()
+                                        .label("History")
+                                        .tooltip(
+                                            "Past reviews of this concept: answers, marks, ratings",
+                                        )
+                                        .disabled(!reviewed)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.show_history(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("review")
+                                        .small()
+                                        .label("Review")
+                                        .tooltip(if detail.points.is_empty() {
+                                            "Add key points first: a review is graded against them"
+                                        } else {
+                                            "Explain this concept from memory and grade yourself"
+                                        })
+                                        .disabled(detail.points.is_empty())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_review(window, cx)
+                                        })),
                                 ),
                         ),
                 )

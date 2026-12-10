@@ -73,7 +73,7 @@ impl Reviewing {
     }
 }
 
-fn rating_name(rating: Rating) -> &'static str {
+pub(super) fn rating_name(rating: Rating) -> &'static str {
     match rating {
         Rating::Again => "Again",
         Rating::Hard => "Hard",
@@ -83,7 +83,7 @@ fn rating_name(rating: Rating) -> &'static str {
 }
 
 /// The four marks with their button label and tooltip.
-const MARKS: [(Mark, &str, &str); 4] = [
+pub(super) const MARKS: [(Mark, &str, &str); 4] = [
     (Mark::Covered, "✓", "Covered it"),
     (Mark::Partial, "~", "Partly, or vaguely"),
     (Mark::Missed, "✗", "Missed it"),
