@@ -2,7 +2,7 @@
 
 A desktop study app built on the Feynman technique: explain concepts from memory and track what you know as a skill tree.
 
-**Status:** early. The graph editor for building concept maps works, and so do reviews with spaced-repetition scheduling; the skill-tree rules (locking concepts, failure propagation) are planned.
+**Status:** early. The graph editor for building concept maps works, and so do reviews with spaced-repetition scheduling and the skill-tree rules (locking concepts, failure propagation, follow-up cards for misconceptions).
 
 ## Build and run
 
