@@ -15,7 +15,16 @@ use nella_core::history::History;
 use nella_core::model::{Map, MapGraph};
 use nella_core::store::Store;
 
-use crate::graph_view::{self, Colors, Scene, Viewport};
+use crate::graph_view::{self, Colors, Pos, Scene, Viewport};
+
+/// A drag on the canvas, from left-button down until it's released.
+enum Drag {
+    /// Moving the view: the pointer's last position.
+    Pan { last: Point<Pixels> },
+    /// Moving a concept. `grab` is where in the node the pointer took hold
+    /// (graph units); `from` is where the node was when the drag began.
+    Node { id: Uuid, grab: Pos, from: Pos },
+}
 
 /// The map being edited, with its undo steps and how it is being viewed.
 struct OpenMap {
@@ -24,8 +33,7 @@ struct OpenMap {
     viewport: Viewport,
     hovered: Option<Uuid>,
     selected: Option<Uuid>,
-    /// While the empty canvas is being dragged: the pointer's last position.
-    panning: Option<Point<Pixels>>,
+    drag: Option<Drag>,
 }
 
 impl OpenMap {
@@ -36,7 +44,7 @@ impl OpenMap {
             viewport: Viewport::default(),
             hovered: None,
             selected: None,
-            panning: None,
+            drag: None,
         }
     }
 }
@@ -297,8 +305,21 @@ impl Editor {
         });
     }
 
-    /// Left button down on the canvas: selects the node under the pointer,
-    /// or clears the selection and starts panning on empty space.
+    /// Writes the open map to the database. Called once after every
+    /// finished edit (a drag saves on release, not while moving), so memory
+    /// and database agree without a save timer.
+    fn save_open(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        if let Err(e) = self.store.save_map(&open.graph) {
+            report(window, cx, format!("Couldn't save the map: {e}"));
+        }
+    }
+
+    /// Left button down on the canvas: selects the node under the pointer
+    /// and starts moving it, or clears the selection and starts panning on
+    /// empty space.
     fn canvas_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -310,11 +331,21 @@ impl Editor {
             return;
         };
         let at = open.viewport.to_graph(origin, event.position);
-        match graph_view::hit_test(&open.graph, at) {
-            Some(id) => open.selected = Some(id),
+        let hit = graph_view::hit_test(&open.graph, at).and_then(|id| open.graph.node(id));
+        match hit {
+            Some(node) => {
+                open.selected = Some(node.id);
+                open.drag = Some(Drag::Node {
+                    id: node.id,
+                    grab: (at.0 - node.x, at.1 - node.y),
+                    from: (node.x, node.y),
+                });
+            }
             None => {
                 open.selected = None;
-                open.panning = Some(event.position);
+                open.drag = Some(Drag::Pan {
+                    last: event.position,
+                });
             }
         }
         cx.notify();
@@ -331,7 +362,8 @@ impl Editor {
         let Some(open) = &mut self.open else {
             return;
         };
-        if open.panning.is_some() {
+        // While dragging, the dragged node stays the hovered one.
+        if open.drag.is_some() {
             return;
         }
         let at = open.viewport.to_graph(origin, event.position);
@@ -368,32 +400,58 @@ impl Editor {
     /// Any pointer move in the window. Registered window-wide during paint,
     /// so a drag that started on the canvas keeps going when the pointer
     /// leaves it (element listeners stop there — see known issues).
-    fn drag_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn drag_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = self.canvas_origin.get();
         let Some(open) = &mut self.open else {
             return;
         };
-        let Some(last) = open.panning else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            // The button was released somewhere we didn't see (outside the
-            // window).
-            open.panning = None;
+        if open.drag.is_none() {
             return;
         }
-        open.viewport.pan_by(last, event.position);
-        open.panning = Some(event.position);
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button was released somewhere we didn't see (outside the
+            // window): end the drag where it got to.
+            self.finish_drag(window, cx);
+            return;
+        }
+        match &mut open.drag {
+            Some(Drag::Pan { last }) => {
+                open.viewport.pan_by(*last, event.position);
+                *last = event.position;
+            }
+            Some(Drag::Node { id, grab, .. }) => {
+                let at = open.viewport.to_graph(origin, event.position);
+                open.graph.move_node(*id, at.0 - grab.0, at.1 - grab.1);
+            }
+            None => {}
+        }
         cx.notify();
     }
 
     /// Any left-button release in the window ends a drag.
-    fn drag_ended(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        if event.button == MouseButton::Left
-            && let Some(open) = &mut self.open
-            && open.panning.take().is_some()
-        {
-            cx.notify();
+    fn drag_ended(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left {
+            self.finish_drag(window, cx);
         }
+    }
+
+    /// Ends the current drag, if any. A moved node becomes one undo step and
+    /// is saved; a click without movement changes nothing.
+    fn finish_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(drag) = open.drag.take() else {
+            return;
+        };
+        if let Drag::Node { id, from, .. } = drag {
+            let moved = open.graph.node(id).is_some_and(|n| (n.x, n.y) != from);
+            if moved {
+                open.history.record_move(&open.graph, id, from);
+                self.save_open(window, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn reset_view(&mut self, cx: &mut Context<Self>) {
@@ -470,21 +528,27 @@ impl Editor {
                                 });
                                 let moved = editor.clone();
                                 window.on_mouse_event(
-                                    move |event: &MouseMoveEvent, phase, _, cx| {
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
                                         if phase.bubble() {
                                             moved
-                                                .update(cx, |this, cx| this.drag_moved(event, cx))
+                                                .update(cx, |this, cx| {
+                                                    this.drag_moved(event, window, cx)
+                                                })
                                                 .ok();
                                         }
                                     },
                                 );
-                                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                                    if phase.bubble() {
-                                        editor
-                                            .update(cx, |this, cx| this.drag_ended(event, cx))
-                                            .ok();
-                                    }
-                                });
+                                window.on_mouse_event(
+                                    move |event: &MouseUpEvent, phase, window, cx| {
+                                        if phase.bubble() {
+                                            editor
+                                                .update(cx, |this, cx| {
+                                                    this.drag_ended(event, window, cx)
+                                                })
+                                                .ok();
+                                        }
+                                    },
+                                );
                             },
                         )
                         .size_full(),
