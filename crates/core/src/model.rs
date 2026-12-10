@@ -75,7 +75,8 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
-/// Why stored records don't form a valid map (see [`MapGraph::from_parts`]).
+/// Why stored records don't form a valid map (see [`MapGraph::from_parts`]),
+/// or why a removed record can't be put back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
     /// A node or link belongs to a different map.
@@ -97,6 +98,17 @@ impl fmt::Display for LoadError {
 }
 
 impl std::error::Error for LoadError {}
+
+/// A node taken out of a map, with its links and where each one was, so
+/// [`MapGraph::restore_node`] can put everything back in the same order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RemovedNode {
+    /// Position in the map's node list.
+    pub index: usize,
+    pub node: Node,
+    /// The node's links with their positions in the link list, ascending.
+    pub edges: Vec<(usize, Edge)>,
+}
 
 /// One map with its nodes and links. Links never form a cycle.
 #[derive(Debug, Clone, PartialEq)]
@@ -221,16 +233,57 @@ impl MapGraph {
         true
     }
 
-    /// Removes the node and every link touching it; returns both (for undo).
+    /// Removes the node and every link touching it; returns both.
     pub fn remove_node(&mut self, id: Uuid) -> Option<(Node, Vec<Edge>)> {
+        let removed = self.take_node(id)?;
+        let edges = removed.edges.into_iter().map(|(_, e)| e).collect();
+        Some((removed.node, edges))
+    }
+
+    /// Like [`remove_node`](Self::remove_node), but remembers positions so
+    /// [`restore_node`](Self::restore_node) can undo it exactly.
+    pub(crate) fn take_node(&mut self, id: Uuid) -> Option<RemovedNode> {
         let index = self.nodes.iter().position(|n| n.id == id)?;
         let node = self.nodes.remove(index);
-        let (removed, kept): (Vec<Edge>, Vec<Edge>) = std::mem::take(&mut self.edges)
-            .into_iter()
-            .partition(|e| e.from_node == id || e.to_node == id);
+        let mut edges = Vec::new();
+        let mut kept = Vec::with_capacity(self.edges.len());
+        for (i, e) in std::mem::take(&mut self.edges).into_iter().enumerate() {
+            if e.from_node == id || e.to_node == id {
+                edges.push((i, e));
+            } else {
+                kept.push(e);
+            }
+        }
         self.edges = kept;
         self.map.updated = now_millis();
-        Some((node, removed))
+        Some(RemovedNode { index, node, edges })
+    }
+
+    /// Puts back a node from [`take_node`](Self::take_node) with its links,
+    /// at their old positions. Checks everything
+    /// [`from_parts`](Self::from_parts) does; on error the map is unchanged.
+    /// `created` is kept, `updated` is set to now.
+    pub(crate) fn restore_node(&mut self, removed: RemovedNode) -> Result<(), LoadError> {
+        let RemovedNode {
+            index,
+            mut node,
+            edges,
+        } = removed;
+        let id = node.id;
+        self.check_new_record(id, node.map_id)?;
+        let now = now_millis();
+        node.updated = now;
+        self.nodes.insert(index.min(self.nodes.len()), node);
+        self.map.updated = now;
+        // Ascending positions rebuild the original order: every earlier link
+        // is back in place by the time each one is inserted.
+        for (i, edge) in edges {
+            if let Err(e) = self.restore_edge(i, edge) {
+                self.take_node(id); // also drops the links restored so far
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Links `prerequisite` → `dependent` and returns the link's ID, unless
@@ -299,11 +352,59 @@ impl MapGraph {
         false
     }
 
-    /// Removes a link and returns it (for undo).
+    /// Removes a link and returns it.
     pub fn remove_edge(&mut self, id: Uuid) -> Option<Edge> {
+        self.take_edge(id).map(|(_, e)| e)
+    }
+
+    /// Like [`remove_edge`](Self::remove_edge), but also returns the link's
+    /// position, for [`restore_edge`](Self::restore_edge).
+    pub(crate) fn take_edge(&mut self, id: Uuid) -> Option<(usize, Edge)> {
         let index = self.edges.iter().position(|e| e.id == id)?;
         self.map.updated = now_millis();
-        Some(self.edges.remove(index))
+        Some((index, self.edges.remove(index)))
+    }
+
+    /// Puts back a link at `index` (or at the end, if the list is shorter),
+    /// unless [`check_requires`](Self::check_requires) or an ID check refuses
+    /// it. `created` is kept, `updated` is set to now.
+    pub(crate) fn restore_edge(&mut self, index: usize, mut edge: Edge) -> Result<(), LoadError> {
+        self.check_new_record(edge.id, edge.map_id)?;
+        self.check_requires(edge.from_node, edge.to_node)
+            .map_err(|reason| LoadError::BadLink {
+                id: edge.id,
+                reason,
+            })?;
+        let now = now_millis();
+        edge.updated = now;
+        self.edges.insert(index.min(self.edges.len()), edge);
+        self.map.updated = now;
+        Ok(())
+    }
+
+    /// A record being put back must belong to this map and have an unused ID.
+    fn check_new_record(&self, id: Uuid, map_id: Uuid) -> Result<(), LoadError> {
+        if map_id != self.map.id {
+            return Err(LoadError::WrongMap(id));
+        }
+        let used = self.nodes.iter().any(|n| n.id == id) || self.edges.iter().any(|e| e.id == id);
+        if used {
+            return Err(LoadError::DuplicateId(id));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl MapGraph {
+    /// A copy with every `updated` set to 0, to compare maps before and after
+    /// an undo (which bumps `updated`).
+    pub(crate) fn without_updated(&self) -> Self {
+        let mut g = self.clone();
+        g.map.updated = 0;
+        g.nodes.iter_mut().for_each(|n| n.updated = 0);
+        g.edges.iter_mut().for_each(|e| e.updated = 0);
+        g
     }
 }
 
@@ -463,6 +564,113 @@ mod tests {
         assert_eq!(g.remove_edge(id), None);
         // With the link gone, the reverse link is allowed.
         assert!(g.add_requires(ids[1], ids[0]).is_ok());
+    }
+
+    /// a → b → c, a → c, plus an unlinked d; links mixed so b's two links are
+    /// not next to each other in the list.
+    fn mixed_map() -> (MapGraph, Vec<Uuid>) {
+        let (mut g, ids) = map_with(&["a", "b", "c", "d"]);
+        g.add_requires(ids[0], ids[1]).unwrap();
+        g.add_requires(ids[0], ids[2]).unwrap();
+        g.add_requires(ids[1], ids[2]).unwrap();
+        (g, ids)
+    }
+
+    #[test]
+    fn restoring_a_node_puts_everything_back_in_order() {
+        let (mut g, ids) = mixed_map();
+        let before = g.without_updated();
+        let removed = g.take_node(ids[1]).unwrap();
+        assert_eq!(removed.index, 1);
+        assert_eq!(
+            removed.edges.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        g.restore_node(removed).unwrap();
+        assert_eq!(g.without_updated(), before);
+    }
+
+    #[test]
+    fn restoring_keeps_created_and_bumps_updated() {
+        let (mut g, ids) = mixed_map();
+        let mut removed = g.take_node(ids[1]).unwrap();
+        let created = removed.node.created;
+        removed.node.updated = 1;
+        removed.edges[0].1.updated = 1;
+        g.restore_node(removed).unwrap();
+        let node = g.node(ids[1]).unwrap();
+        assert_eq!(node.created, created);
+        assert!(node.updated > 1);
+        assert!(g.edges().iter().all(|e| e.updated > 1));
+    }
+
+    #[test]
+    fn restoring_a_node_whose_id_is_taken_changes_nothing() {
+        let (mut g, ids) = mixed_map();
+        let mut removed = g.take_node(ids[1]).unwrap();
+        removed.node.id = ids[3];
+        let before = g.clone();
+        assert_eq!(g.restore_node(removed), Err(LoadError::DuplicateId(ids[3])));
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn restoring_a_node_of_another_map_is_refused() {
+        let (mut g, ids) = mixed_map();
+        let mut removed = g.take_node(ids[3]).unwrap();
+        removed.node.map_id = Uuid::now_v7();
+        assert_eq!(g.restore_node(removed), Err(LoadError::WrongMap(ids[3])));
+    }
+
+    #[test]
+    fn restoring_a_node_with_a_bad_link_rolls_back() {
+        let (mut g, ids) = mixed_map();
+        let removed = g.take_node(ids[1]).unwrap();
+        // Meanwhile a → c was replaced by c → a, so a → b → c would close a
+        // cycle.
+        let a_to_c = g.edges()[0].id;
+        g.remove_edge(a_to_c);
+        g.add_requires(ids[2], ids[0]).unwrap();
+        let before = g.clone();
+        let bad = removed.edges[1].1.id; // b → c, restored after a → b
+        assert_eq!(
+            g.restore_node(removed),
+            Err(LoadError::BadLink {
+                id: bad,
+                reason: LinkError::WouldCreateCycle,
+            })
+        );
+        assert_eq!(g.nodes(), before.nodes());
+        assert_eq!(g.edges(), before.edges());
+    }
+
+    #[test]
+    fn restoring_a_link_puts_it_back_in_place() {
+        let (mut g, _) = mixed_map();
+        let before = g.without_updated();
+        let middle = g.edges()[1].id;
+        let (index, edge) = g.take_edge(middle).unwrap();
+        assert_eq!(index, 1);
+        g.restore_edge(index, edge.clone()).unwrap();
+        assert_eq!(g.without_updated(), before);
+        assert_eq!(
+            g.restore_edge(index, edge.clone()),
+            Err(LoadError::DuplicateId(edge.id))
+        );
+    }
+
+    #[test]
+    fn restoring_a_link_that_would_close_a_cycle_is_refused() {
+        let (mut g, ids) = mixed_map();
+        let (index, edge) = g.take_edge(g.edges()[0].id).unwrap(); // a → b
+        g.add_requires(ids[1], ids[0]).unwrap();
+        assert_eq!(
+            g.restore_edge(index, edge.clone()),
+            Err(LoadError::BadLink {
+                id: edge.id,
+                reason: LinkError::WouldCreateCycle,
+            })
+        );
     }
 
     /// Whatever links are attempted, the accepted ones can always be laid out.

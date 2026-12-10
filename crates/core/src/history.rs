@@ -1,0 +1,681 @@
+//! Undo/redo for the edits to one map.
+//!
+//! The UI makes every edit through a [`History`], which performs it on the
+//! [`MapGraph`] and records only what changed, not a copy of the map. A step
+//! that no longer fits the map (possible only if something edited the map
+//! without going through the history) is refused: the map is left as it was
+//! and the history is cleared.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use uuid::Uuid;
+
+use crate::model::{Edge, LinkError, LoadError, MapGraph, RemovedNode};
+
+/// How many undo steps [`History::new`] keeps.
+pub const DEFAULT_LIMIT: usize = 100;
+
+type Pos = (f32, f32);
+
+/// One recorded change, with enough to apply it in either direction.
+#[derive(Debug, Clone, PartialEq)]
+enum Edit {
+    RenameMap {
+        old: String,
+        new: String,
+    },
+    /// A new node (without links).
+    AddNode(RemovedNode),
+    /// A removed node with its links.
+    RemoveNode(RemovedNode),
+    MoveNode {
+        id: Uuid,
+        from: Pos,
+        to: Pos,
+    },
+    RenameNode {
+        id: Uuid,
+        old: String,
+        new: String,
+    },
+    SetNotes {
+        id: Uuid,
+        old: String,
+        new: String,
+    },
+    AddLink {
+        index: usize,
+        edge: Edge,
+    },
+    RemoveLink {
+        index: usize,
+        edge: Edge,
+    },
+    /// Edits undone and redone as one step; recorded in the order they were made.
+    Batch(Vec<Edit>),
+}
+
+/// Why an undo or redo step couldn't be applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoError {
+    /// The step needs a node or link that is no longer in the map.
+    Missing(Uuid),
+    /// A node or link can't be put back.
+    Restore(LoadError),
+}
+
+impl fmt::Display for UndoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(id) => write!(f, "record {id} is no longer in the map"),
+            Self::Restore(e) => write!(f, "can't put a record back: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for UndoError {}
+
+/// Undo and redo steps for one map. Use one per open map and drop it (or
+/// [`clear`](Self::clear) it) when another map is opened.
+#[derive(Debug, Clone)]
+pub struct History {
+    undo: VecDeque<Edit>,
+    redo: Vec<Edit>,
+    limit: usize,
+    /// How many [`batch`](Self::batch) calls are running, and their edits.
+    batch_depth: usize,
+    pending: Vec<Edit>,
+    /// The newest step is a text edit that the next edit of the same text
+    /// joins, so typing a title is one step rather than one per key.
+    text_open: bool,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl History {
+    /// Keeps the last [`DEFAULT_LIMIT`] steps.
+    pub fn new() -> Self {
+        Self::with_limit(DEFAULT_LIMIT)
+    }
+
+    /// Keeps the last `limit` steps; older ones are dropped.
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            limit,
+            batch_depth: 0,
+            pending: Vec::new(),
+            text_open: false,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.text_open = false;
+    }
+
+    /// Ends the current text edit: the next change to a title, notes or the
+    /// map name starts a new step. Call when a text field loses focus.
+    pub fn seal(&mut self) {
+        self.text_open = false;
+    }
+
+    pub fn rename_map(&mut self, graph: &mut MapGraph, name: impl Into<String>) {
+        let new = name.into();
+        let old = graph.map().name.clone();
+        if old != new {
+            graph.rename(new.clone());
+            self.record(Edit::RenameMap { old, new });
+        }
+    }
+
+    pub fn add_node(
+        &mut self,
+        graph: &mut MapGraph,
+        title: impl Into<String>,
+        x: f32,
+        y: f32,
+    ) -> Uuid {
+        let id = graph.add_node(title, x, y);
+        let index = graph.nodes().len() - 1;
+        self.record(Edit::AddNode(RemovedNode {
+            index,
+            node: graph.nodes()[index].clone(),
+            edges: Vec::new(),
+        }));
+        id
+    }
+
+    /// Returns `false` if the map has no such node.
+    pub fn rename_node(
+        &mut self,
+        graph: &mut MapGraph,
+        id: Uuid,
+        title: impl Into<String>,
+    ) -> bool {
+        let Some(old) = graph.node(id).map(|n| n.title.clone()) else {
+            return false;
+        };
+        let new = title.into();
+        if old != new {
+            graph.rename_node(id, new.clone());
+            self.record(Edit::RenameNode { id, old, new });
+        }
+        true
+    }
+
+    /// Returns `false` if the map has no such node.
+    pub fn set_notes(&mut self, graph: &mut MapGraph, id: Uuid, notes: impl Into<String>) -> bool {
+        let Some(old) = graph.node(id).map(|n| n.notes.clone()) else {
+            return false;
+        };
+        let new = notes.into();
+        if old != new {
+            graph.set_notes(id, new.clone());
+            self.record(Edit::SetNotes { id, old, new });
+        }
+        true
+    }
+
+    /// Returns `false` if the map has no such node.
+    pub fn move_node(&mut self, graph: &mut MapGraph, id: Uuid, x: f32, y: f32) -> bool {
+        let Some(from) = graph.node(id).map(|n| (n.x, n.y)) else {
+            return false;
+        };
+        graph.move_node(id, x, y);
+        self.record_move(graph, id, from)
+    }
+
+    /// For drags: the UI moves the node with [`MapGraph::move_node`] while
+    /// dragging, then calls this on release with where the drag started.
+    /// Records one step from `from` to where the node is now (nothing if it
+    /// didn't move). Returns `false` if the map has no such node.
+    pub fn record_move(&mut self, graph: &MapGraph, id: Uuid, from: (f32, f32)) -> bool {
+        let Some(to) = graph.node(id).map(|n| (n.x, n.y)) else {
+            return false;
+        };
+        if from != to {
+            self.record(Edit::MoveNode { id, from, to });
+        }
+        true
+    }
+
+    /// Removes the node and its links. Returns `false` if there's no such node.
+    pub fn remove_node(&mut self, graph: &mut MapGraph, id: Uuid) -> bool {
+        let Some(removed) = graph.take_node(id) else {
+            return false;
+        };
+        self.record(Edit::RemoveNode(removed));
+        true
+    }
+
+    /// Like [`MapGraph::add_requires`]; a refused link records nothing.
+    pub fn add_requires(
+        &mut self,
+        graph: &mut MapGraph,
+        prerequisite: Uuid,
+        dependent: Uuid,
+    ) -> Result<Uuid, LinkError> {
+        let id = graph.add_requires(prerequisite, dependent)?;
+        let index = graph.edges().len() - 1;
+        self.record(Edit::AddLink {
+            index,
+            edge: graph.edges()[index].clone(),
+        });
+        Ok(id)
+    }
+
+    /// Returns `false` if the map has no such link.
+    pub fn remove_edge(&mut self, graph: &mut MapGraph, id: Uuid) -> bool {
+        let Some((index, edge)) = graph.take_edge(id) else {
+            return false;
+        };
+        self.record(Edit::RemoveLink { index, edge });
+        true
+    }
+
+    /// Runs `f` and records every edit it makes through the history as one
+    /// step, e.g. deleting a multi-selection or an auto-layout. Nested calls
+    /// join the outermost step.
+    pub fn batch<R>(
+        &mut self,
+        graph: &mut MapGraph,
+        f: impl FnOnce(&mut Self, &mut MapGraph) -> R,
+    ) -> R {
+        self.batch_depth += 1;
+        let result = f(self, graph);
+        self.batch_depth -= 1;
+        if self.batch_depth == 0 && !self.pending.is_empty() {
+            let mut edits = std::mem::take(&mut self.pending);
+            let edit = if edits.len() == 1 {
+                edits.remove(0)
+            } else {
+                Edit::Batch(edits)
+            };
+            // A batch never joins or is joined by a text edit.
+            self.text_open = false;
+            self.record(edit);
+            self.text_open = false;
+        }
+        result
+    }
+
+    /// Undoes the newest step. `Ok(false)` if there is none (or a
+    /// [`batch`](Self::batch) is running). On error the map is unchanged and
+    /// the history is cleared.
+    pub fn undo(&mut self, graph: &mut MapGraph) -> Result<bool, UndoError> {
+        if self.batch_depth > 0 {
+            return Ok(false);
+        }
+        self.text_open = false;
+        let Some(edit) = self.undo.pop_back() else {
+            return Ok(false);
+        };
+        match apply(graph, &edit, false) {
+            Ok(()) => {
+                self.redo.push(edit);
+                Ok(true)
+            }
+            Err(e) => {
+                self.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// Redoes the newest undone step; otherwise like [`undo`](Self::undo).
+    pub fn redo(&mut self, graph: &mut MapGraph) -> Result<bool, UndoError> {
+        if self.batch_depth > 0 {
+            return Ok(false);
+        }
+        self.text_open = false;
+        let Some(edit) = self.redo.pop() else {
+            return Ok(false);
+        };
+        match apply(graph, &edit, true) {
+            Ok(()) => {
+                self.undo.push_back(edit);
+                Ok(true)
+            }
+            Err(e) => {
+                self.clear();
+                Err(e)
+            }
+        }
+    }
+
+    fn record(&mut self, edit: Edit) {
+        if self.batch_depth > 0 {
+            self.pending.push(edit);
+            return;
+        }
+        self.redo.clear();
+        let is_text = matches!(
+            edit,
+            Edit::RenameMap { .. } | Edit::RenameNode { .. } | Edit::SetNotes { .. }
+        );
+        if is_text
+            && self.text_open
+            && let Some(last) = self.undo.back_mut()
+            && merge(last, &edit)
+        {
+            // Typed back to where the step started: nothing left to undo.
+            if is_noop(last) {
+                self.undo.pop_back();
+                self.text_open = false;
+            }
+            return;
+        }
+        self.text_open = is_text;
+        self.undo.push_back(edit);
+        if self.undo.len() > self.limit {
+            self.undo.pop_front();
+        }
+    }
+}
+
+/// Joins `next` into `last` if both edit the same text.
+fn merge(last: &mut Edit, next: &Edit) -> bool {
+    match (last, next) {
+        (Edit::RenameMap { new, .. }, Edit::RenameMap { new: next_new, .. }) => {
+            new.clone_from(next_new);
+            true
+        }
+        (
+            Edit::RenameNode { id, new, .. },
+            Edit::RenameNode {
+                id: next_id,
+                new: next_new,
+                ..
+            },
+        )
+        | (
+            Edit::SetNotes { id, new, .. },
+            Edit::SetNotes {
+                id: next_id,
+                new: next_new,
+                ..
+            },
+        ) if *id == *next_id => {
+            new.clone_from(next_new);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_noop(edit: &Edit) -> bool {
+    match edit {
+        Edit::RenameMap { old, new }
+        | Edit::RenameNode { old, new, .. }
+        | Edit::SetNotes { old, new, .. } => old == new,
+        Edit::MoveNode { from, to, .. } => from == to,
+        _ => false,
+    }
+}
+
+/// Applies `edit` (`forward`) or its reverse. On error the map is unchanged.
+fn apply(graph: &mut MapGraph, edit: &Edit, forward: bool) -> Result<(), UndoError> {
+    let pick = |old: &String, new: &String| if forward { new.clone() } else { old.clone() };
+    match edit {
+        Edit::RenameMap { old, new } => {
+            graph.rename(pick(old, new));
+            Ok(())
+        }
+        Edit::AddNode(removed) if forward => restore_node(graph, removed),
+        Edit::RemoveNode(removed) if !forward => restore_node(graph, removed),
+        Edit::AddNode(removed) | Edit::RemoveNode(removed) => {
+            let id = removed.node.id;
+            graph
+                .take_node(id)
+                .map(|_| ())
+                .ok_or(UndoError::Missing(id))
+        }
+        Edit::MoveNode { id, from, to } => {
+            let (x, y) = if forward { *to } else { *from };
+            found(graph.move_node(*id, x, y), *id)
+        }
+        Edit::RenameNode { id, old, new } => found(graph.rename_node(*id, pick(old, new)), *id),
+        Edit::SetNotes { id, old, new } => found(graph.set_notes(*id, pick(old, new)), *id),
+        Edit::AddLink { index, edge } if forward => restore_edge(graph, *index, edge),
+        Edit::RemoveLink { index, edge } if !forward => restore_edge(graph, *index, edge),
+        Edit::AddLink { edge, .. } | Edit::RemoveLink { edge, .. } => graph
+            .take_edge(edge.id)
+            .map(|_| ())
+            .ok_or(UndoError::Missing(edge.id)),
+        Edit::Batch(edits) => apply_batch(graph, edits, forward),
+    }
+}
+
+fn found(ok: bool, id: Uuid) -> Result<(), UndoError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(UndoError::Missing(id))
+    }
+}
+
+fn restore_node(graph: &mut MapGraph, removed: &RemovedNode) -> Result<(), UndoError> {
+    graph
+        .restore_node(removed.clone())
+        .map_err(UndoError::Restore)
+}
+
+fn restore_edge(graph: &mut MapGraph, index: usize, edge: &Edge) -> Result<(), UndoError> {
+    graph
+        .restore_edge(index, edge.clone())
+        .map_err(UndoError::Restore)
+}
+
+/// Redo runs the edits in order, undo newest first. If one fails, the ones
+/// already applied are reversed, so the map is as it was.
+fn apply_batch(graph: &mut MapGraph, edits: &[Edit], forward: bool) -> Result<(), UndoError> {
+    let ordered: Vec<&Edit> = if forward {
+        edits.iter().collect()
+    } else {
+        edits.iter().rev().collect()
+    };
+    for (done, edit) in ordered.iter().enumerate() {
+        if let Err(e) = apply(graph, edit, forward) {
+            for edit in ordered[..done].iter().rev() {
+                // Reversing an edit that just succeeded can't fail.
+                let _ = apply(graph, edit, !forward);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nodes a, b, c, d; links a → b, a → c, b → c (b's links not adjacent).
+    fn sample() -> (MapGraph, Vec<Uuid>) {
+        let mut g = MapGraph::new("Sample");
+        let ids: Vec<Uuid> = ["a", "b", "c", "d"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| g.add_node(*t, i as f32 * 100., 0.))
+            .collect();
+        g.add_requires(ids[0], ids[1]).unwrap();
+        g.add_requires(ids[0], ids[2]).unwrap();
+        g.add_requires(ids[1], ids[2]).unwrap();
+        (g, ids)
+    }
+
+    /// Makes one edit through a fresh history on the sample map, then checks
+    /// that undo restores the map and redo the edit, twice over.
+    fn round_trip(name: &str, edit: impl FnOnce(&mut History, &mut MapGraph, &[Uuid])) {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let before = g.without_updated();
+        edit(&mut h, &mut g, &ids);
+        let after = g.without_updated();
+        assert_ne!(after, before, "{name}: the edit should change the map");
+        for _ in 0..2 {
+            assert_eq!(h.undo(&mut g), Ok(true), "{name}: undo");
+            assert_eq!(g.without_updated(), before, "{name}: after undo");
+            assert!(!h.can_undo(), "{name}: should be one step");
+            assert_eq!(h.redo(&mut g), Ok(true), "{name}: redo");
+            assert_eq!(g.without_updated(), after, "{name}: after redo");
+            assert!(!h.can_redo(), "{name}: redo list should be empty");
+        }
+    }
+
+    #[test]
+    fn every_edit_undoes_and_redoes() {
+        round_trip("rename map", |h, g, _| h.rename_map(g, "Renamed"));
+        round_trip("add node", |h, g, _| {
+            h.add_node(g, "e", 400., 0.);
+        });
+        round_trip("rename node", |h, g, ids| {
+            assert!(h.rename_node(g, ids[0], "A"));
+        });
+        round_trip("set notes", |h, g, ids| {
+            assert!(h.set_notes(g, ids[0], "Some notes"));
+        });
+        round_trip("move node", |h, g, ids| {
+            assert!(h.move_node(g, ids[0], 10., 20.));
+        });
+        round_trip("drag", |h, g, ids| {
+            let start = g.node(ids[0]).map(|n| (n.x, n.y)).unwrap();
+            g.move_node(ids[0], 5., 5.);
+            g.move_node(ids[0], 10., 20.);
+            assert!(h.record_move(g, ids[0], start));
+        });
+        round_trip("remove node with links", |h, g, ids| {
+            assert!(h.remove_node(g, ids[1]));
+        });
+        round_trip("add link", |h, g, ids| {
+            h.add_requires(g, ids[2], ids[3]).unwrap();
+        });
+        round_trip("remove link", |h, g, _| {
+            let middle = g.edges()[1].id;
+            assert!(h.remove_edge(g, middle));
+        });
+        round_trip("batch", |h, g, ids| {
+            h.batch(g, |h, g| {
+                assert!(h.remove_node(g, ids[1]));
+                h.add_requires(g, ids[2], ids[3]).unwrap();
+                assert!(h.move_node(g, ids[3], 0., 300.));
+                // A nested batch joins the outer one.
+                h.batch(g, |h, g| h.rename_map(g, "Renamed"));
+            });
+        });
+    }
+
+    #[test]
+    fn refused_and_unchanged_edits_record_nothing() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        assert_eq!(
+            h.add_requires(&mut g, ids[2], ids[0]),
+            Err(LinkError::WouldCreateCycle)
+        );
+        h.rename_map(&mut g, "Sample");
+        assert!(h.rename_node(&mut g, ids[0], "a"));
+        assert!(h.set_notes(&mut g, ids[0], ""));
+        assert!(h.move_node(&mut g, ids[0], 0., 0.));
+        assert!(h.record_move(&g, ids[0], (0., 0.)));
+        h.batch(&mut g, |_, _| {});
+        let missing = Uuid::now_v7();
+        assert!(!h.rename_node(&mut g, missing, "x"));
+        assert!(!h.move_node(&mut g, missing, 1., 1.));
+        assert!(!h.remove_node(&mut g, missing));
+        assert!(!h.remove_edge(&mut g, missing));
+        assert!(!h.can_undo());
+        assert_eq!(h.undo(&mut g), Ok(false));
+        assert_eq!(h.redo(&mut g), Ok(false));
+    }
+
+    #[test]
+    fn typing_a_title_is_one_step() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        for title in ["V", "Ve", "Vec"] {
+            h.rename_node(&mut g, ids[0], title);
+        }
+        h.undo(&mut g).unwrap();
+        assert_eq!(g.node(ids[0]).unwrap().title, "a");
+        assert!(!h.can_undo());
+        h.redo(&mut g).unwrap();
+        assert_eq!(g.node(ids[0]).unwrap().title, "Vec");
+    }
+
+    #[test]
+    fn seal_and_other_edits_end_a_text_step() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.set_notes(&mut g, ids[0], "one");
+        h.seal();
+        h.set_notes(&mut g, ids[0], "one two");
+        h.move_node(&mut g, ids[0], 1., 1.);
+        h.set_notes(&mut g, ids[0], "one two three");
+        h.set_notes(&mut g, ids[1], "other node");
+        let notes = |g: &MapGraph| g.node(ids[0]).unwrap().notes.clone();
+        h.undo(&mut g).unwrap(); // other node
+        assert_eq!(notes(&g), "one two three");
+        h.undo(&mut g).unwrap();
+        assert_eq!(notes(&g), "one two");
+        h.undo(&mut g).unwrap(); // the move
+        h.undo(&mut g).unwrap();
+        assert_eq!(notes(&g), "one");
+        h.undo(&mut g).unwrap();
+        assert_eq!(notes(&g), "");
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn typing_back_to_the_start_leaves_no_step() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.rename_node(&mut g, ids[0], "ab");
+        h.rename_node(&mut g, ids[0], "a");
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn a_new_edit_clears_redo() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.move_node(&mut g, ids[0], 1., 1.);
+        h.undo(&mut g).unwrap();
+        assert!(h.can_redo());
+        h.move_node(&mut g, ids[0], 2., 2.);
+        assert!(!h.can_redo());
+    }
+
+    #[test]
+    fn only_the_newest_steps_are_kept() {
+        let (mut g, ids) = sample();
+        let mut h = History::with_limit(3);
+        for i in 1..=5 {
+            h.move_node(&mut g, ids[0], i as f32, 0.);
+        }
+        while h.undo(&mut g).unwrap() {}
+        assert_eq!(g.node(ids[0]).unwrap().x, 2.);
+    }
+
+    #[test]
+    fn a_step_that_no_longer_fits_is_refused_and_clears_history() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.move_node(&mut g, ids[0], 1., 1.);
+        let e = h.add_node(&mut g, "e", 0., 0.);
+        g.remove_node(e); // bypasses the history
+        let before = g.clone();
+        assert_eq!(h.undo(&mut g), Err(UndoError::Missing(e)));
+        assert_eq!(g, before);
+        assert!(!h.can_undo() && !h.can_redo());
+    }
+
+    #[test]
+    fn a_failing_batch_is_rolled_back() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let e = h.batch(&mut g, |h, g| {
+            let e = h.add_node(g, "e", 0., 0.);
+            h.move_node(g, ids[0], 1., 1.);
+            e
+        });
+        g.remove_node(e); // bypasses the history
+        let before = g.without_updated();
+        // Undo moves a back first, then fails on e and moves a forward again.
+        assert_eq!(h.undo(&mut g), Err(UndoError::Missing(e)));
+        assert_eq!(g.without_updated(), before);
+    }
+
+    #[test]
+    fn a_restore_that_would_close_a_cycle_is_refused() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let a_to_b = g.edges()[0].id;
+        h.remove_edge(&mut g, a_to_b);
+        g.add_requires(ids[1], ids[0]).unwrap(); // bypasses the history
+        let err = h.undo(&mut g).unwrap_err();
+        assert!(matches!(
+            err,
+            UndoError::Restore(LoadError::BadLink {
+                reason: LinkError::WouldCreateCycle,
+                ..
+            })
+        ));
+    }
+}
