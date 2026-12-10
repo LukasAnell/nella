@@ -87,7 +87,9 @@ pub struct History {
     batch_depth: usize,
     pending: Vec<Edit>,
     /// The newest step is a text edit that the next edit of the same text
-    /// joins, so typing a title is one step rather than one per key.
+    /// joins, so typing a title is one step rather than one per key; or a
+    /// new node that the next rename of it joins, so adding and naming a
+    /// node is one step.
     text_open: bool,
 }
 
@@ -130,7 +132,8 @@ impl History {
     }
 
     /// Ends the current text edit: the next change to a title, notes or the
-    /// map name starts a new step. Call when a text field loses focus.
+    /// map name starts a new step. Call when a text field closes or loses
+    /// focus.
     pub fn seal(&mut self) {
         self.text_open = false;
     }
@@ -144,6 +147,9 @@ impl History {
         }
     }
 
+    /// Adds a node as one step. Renaming it next, before any other edit or
+    /// [`seal`](Self::seal), joins that step, so undo removes the named node
+    /// at once.
     pub fn add_node(
         &mut self,
         graph: &mut MapGraph,
@@ -341,7 +347,7 @@ impl History {
             }
             return;
         }
-        self.text_open = is_text;
+        self.text_open = is_text || matches!(edit, Edit::AddNode(_));
         self.undo.push_back(edit);
         if self.undo.len() > self.limit {
             self.undo.pop_front();
@@ -349,9 +355,14 @@ impl History {
     }
 }
 
-/// Joins `next` into `last` if both edit the same text.
+/// Joins `next` into `last` if both edit the same text, or if `next` names
+/// the node `last` added.
 fn merge(last: &mut Edit, next: &Edit) -> bool {
     match (last, next) {
+        (Edit::AddNode(added), Edit::RenameNode { id, new, .. }) if added.node.id == *id => {
+            added.node.title.clone_from(new);
+            true
+        }
         (Edit::RenameMap { new, .. }, Edit::RenameMap { new: next_new, .. }) => {
             new.clone_from(next_new);
             true
@@ -608,6 +619,44 @@ mod tests {
         let mut h = History::new();
         h.rename_node(&mut g, ids[0], "ab");
         h.rename_node(&mut g, ids[0], "a");
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn adding_and_naming_a_node_is_one_step() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.move_node(&mut g, ids[0], 1., 1.);
+        let e = h.add_node(&mut g, "New concept", 0., 0.);
+        h.rename_node(&mut g, e, "Eigen");
+        h.rename_node(&mut g, e, "Eigenvalues");
+        h.undo(&mut g).unwrap();
+        assert!(g.node(e).is_none());
+        assert_eq!(g.node(ids[0]).map(|n| (n.x, n.y)), Some((1., 1.)));
+        h.redo(&mut g).unwrap();
+        assert_eq!(g.node(e).unwrap().title, "Eigenvalues");
+    }
+
+    #[test]
+    fn seal_and_other_edits_end_naming_a_new_node() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let e = h.add_node(&mut g, "e", 0., 0.);
+        h.seal();
+        h.rename_node(&mut g, e, "sealed");
+        let f = h.add_node(&mut g, "f", 0., 0.);
+        h.move_node(&mut g, ids[0], 1., 1.);
+        h.rename_node(&mut g, f, "after a move");
+        let title = |g: &MapGraph, id| g.node(id).map(|n| n.title.clone());
+        h.undo(&mut g).unwrap();
+        assert_eq!(title(&g, f).as_deref(), Some("f"));
+        h.undo(&mut g).unwrap(); // the move
+        h.undo(&mut g).unwrap();
+        assert_eq!(title(&g, f), None);
+        h.undo(&mut g).unwrap();
+        assert_eq!(title(&g, e).as_deref(), Some("e"));
+        h.undo(&mut g).unwrap();
+        assert_eq!(title(&g, e), None);
         assert!(!h.can_undo());
     }
 

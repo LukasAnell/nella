@@ -552,8 +552,11 @@ impl Editor {
         let changed = !title.is_empty() && open.graph.node(id).is_some_and(|n| n.title != title);
         if changed {
             open.history.rename_node(&mut open.graph, id, title);
-            // Each rename is its own step, even of the same concept.
-            open.history.seal();
+        }
+        // Each rename is its own step, even of the same concept, and a
+        // concept added earlier no longer joins it.
+        open.history.seal();
+        if changed {
             self.save_open(window, cx);
         }
         // Back to the canvas, so Delete works without clicking it first.
@@ -566,6 +569,8 @@ impl Editor {
         if let Some(open) = &mut self.open
             && open.renaming.take().is_some()
         {
+            // A later rename of a just-added concept is its own step.
+            open.history.seal();
             self.canvas_focus.focus(window, cx);
             cx.notify();
         }
