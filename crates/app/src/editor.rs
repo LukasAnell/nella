@@ -1,6 +1,7 @@
 //! The main window: a sidebar of maps and the open map.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -14,6 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
+use nella_core::layout::{self, LayoutError, Spacing};
 use nella_core::model::{Map, MapGraph};
 use nella_core::store::Store;
 
@@ -89,6 +91,9 @@ struct OpenMap {
     /// Where the canvas was last right-clicked (graph units), for the
     /// menu's "Add concept here".
     menu_at: Pos,
+    /// The auto-layout being computed, if any. Dropped (and so cancelled)
+    /// with the map when another one is opened.
+    layout_task: Option<Task<()>>,
 }
 
 impl OpenMap {
@@ -102,6 +107,7 @@ impl OpenMap {
             drag: None,
             renaming: None,
             menu_at: (0., 0.),
+            layout_task: None,
         }
     }
 
@@ -113,6 +119,42 @@ impl OpenMap {
             .or_else(|| {
                 graph_view::hit_link(&self.graph, at, self.viewport.zoom).map(Selection::Link)
             })
+    }
+}
+
+/// What an auto-layout is computed from: the concepts in map order and the
+/// links between them. Positions don't matter, as the layout replaces them.
+#[derive(PartialEq)]
+struct Shape {
+    nodes: Vec<Uuid>,
+    links: Vec<(Uuid, Uuid)>,
+}
+
+impl Shape {
+    fn of(graph: &MapGraph) -> Self {
+        Self {
+            nodes: graph.nodes().iter().map(|n| n.id).collect(),
+            links: graph
+                .edges()
+                .iter()
+                .map(|e| (e.from_node, e.to_node))
+                .collect(),
+        }
+    }
+
+    /// The links as `(prerequisite, dependent)` indices into `nodes`, as
+    /// `layout::layout` takes them.
+    fn link_indices(&self) -> Vec<(usize, usize)> {
+        let index: HashMap<Uuid, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+        self.links
+            .iter()
+            .filter_map(|(from, to)| Some((*index.get(from)?, *index.get(to)?)))
+            .collect()
     }
 }
 
@@ -634,6 +676,69 @@ impl Editor {
         self.add_concept(center, window, cx);
     }
 
+    /// The header's "Auto-layout" button: computes a layered layout
+    /// (prerequisites above dependents, unlinked concepts in a grid to the
+    /// right) on a background thread; `apply_layout` takes it from there.
+    fn auto_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let shape = Shape::of(&open.graph);
+        let (count, links) = (shape.nodes.len(), shape.link_indices());
+        let spacing = Spacing {
+            node_width: NODE_W,
+            node_height: NODE_H,
+            ..Spacing::default()
+        };
+        let task = cx.background_spawn(async move { layout::layout(count, &links, &spacing) });
+        open.layout_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.apply_layout(shape, result, window, cx)
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Moves every concept to its computed place as one undo step, saves,
+    /// and resets the view so the layout's top-left is in sight. If concepts
+    /// or links changed while the layout ran, starts over instead.
+    fn apply_layout(
+        &mut self,
+        shape: Shape,
+        result: Result<Vec<Pos>, LayoutError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        open.layout_task = None;
+        let positions = match result {
+            Ok(positions) => positions,
+            // Can't happen for a map that passed the cycle check.
+            Err(e) => {
+                report(window, cx, format!("Couldn't lay out the map: {e}."));
+                cx.notify();
+                return;
+            }
+        };
+        if Shape::of(&open.graph) != shape {
+            self.auto_layout(window, cx);
+            return;
+        }
+        open.history.batch(&mut open.graph, |history, graph| {
+            for (&id, &(x, y)) in shape.nodes.iter().zip(&positions) {
+                history.move_node(graph, id, x, y);
+            }
+        });
+        open.viewport = Viewport::default();
+        self.save_open(window, cx);
+        cx.notify();
+    }
+
     /// Left button down on the canvas: selects the node under the pointer
     /// and starts moving it, or opens its title field on a double-click. On
     /// empty space, clears the selection and starts panning, or adds a
@@ -942,6 +1047,15 @@ impl Editor {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.add_concept_in_view(window, cx)
                             })),
+                    )
+                    .child(
+                        Button::new("auto-layout")
+                            .ghost()
+                            .label("Auto-layout")
+                            .disabled(open.graph.nodes().is_empty() || open.layout_task.is_some())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.auto_layout(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("reset-view")
