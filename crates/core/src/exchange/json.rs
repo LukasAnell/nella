@@ -2,20 +2,23 @@
 //! also the backup format. Files carry a format name and version; a file
 //! from a newer nella is refused rather than half-read.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Millis, Node};
+use crate::review::{Mark, Rating, Review, ReviewMark};
 
 /// The `format` field of every nella map file.
 const FORMAT: &str = "nella-map";
 /// The file version this build writes, and the newest it reads. Version 2
 /// added each concept's `reference` and `key_points`; version 1 files are
 /// still read, with those left empty. Version 3 added `reference_locked`;
-/// older files are read with every reference unlocked.
-const VERSION: u32 = 3;
+/// older files are read with every reference unlocked. Version 4 added the
+/// top-level `reviews` list; older files are read with no reviews.
+const VERSION: u32 = 4;
 
 /// Why a file couldn't be imported.
 #[derive(Debug)]
@@ -29,6 +32,10 @@ pub enum ImportError {
     /// The records don't form a valid map (duplicate IDs, a link to a
     /// missing concept, a cycle, …).
     Invalid(LoadError),
+    /// A review is of a concept the file doesn't have.
+    ReviewOfUnknownConcept(Uuid),
+    /// Two reviews have the same ID.
+    DuplicateReview(Uuid),
 }
 
 impl fmt::Display for ImportError {
@@ -41,6 +48,12 @@ impl fmt::Display for ImportError {
                 "this file needs a newer nella (file version {v}; this one reads up to {VERSION})"
             ),
             Self::Invalid(e) => write!(f, "the map in this file is invalid: {e}"),
+            Self::ReviewOfUnknownConcept(id) => {
+                write!(f, "a review in this file is of an unknown concept ({id})")
+            }
+            Self::DuplicateReview(id) => {
+                write!(f, "two reviews in this file have the same ID ({id})")
+            }
         }
     }
 }
@@ -50,7 +63,10 @@ impl std::error::Error for ImportError {
         match self {
             Self::Syntax(e) => Some(e),
             Self::Invalid(e) => Some(e),
-            Self::NotAMap | Self::NewerVersion(_) => None,
+            Self::NotAMap
+            | Self::NewerVersion(_)
+            | Self::ReviewOfUnknownConcept(_)
+            | Self::DuplicateReview(_) => None,
         }
     }
 }
@@ -69,6 +85,9 @@ struct File {
     map: MapRecord,
     concepts: Vec<Concept>,
     links: Vec<Link>,
+    /// Missing in files before version 4.
+    #[serde(default)]
+    reviews: Vec<ReviewRecord>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,9 +145,110 @@ enum Kind {
     Requires,
 }
 
-/// The map as a pretty-printed JSON file.
+/// A saved review; it belongs to the file's map and to the concept named in
+/// `concept`.
+#[derive(Serialize, Deserialize)]
+struct ReviewRecord {
+    id: Uuid,
+    concept: Uuid,
+    started: Millis,
+    finished: Millis,
+    answer: String,
+    gave_up: bool,
+    rating: RatingName,
+    /// One per key point, in the checklist's order.
+    marks: Vec<MarkRecord>,
+    created: Millis,
+    updated: Millis,
+}
+
+/// A mark with the key point it was given to and that key point's wording at
+/// review time (the key point itself may be gone from the concept).
+#[derive(Serialize, Deserialize)]
+struct MarkRecord {
+    key_point: Uuid,
+    text: String,
+    mark: MarkName,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MarkName {
+    Covered,
+    Partial,
+    Missed,
+    Wrong,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RatingName {
+    Again,
+    Hard,
+    Good,
+    Easy,
+}
+
+impl From<Mark> for MarkName {
+    fn from(mark: Mark) -> Self {
+        match mark {
+            Mark::Covered => Self::Covered,
+            Mark::Partial => Self::Partial,
+            Mark::Missed => Self::Missed,
+            Mark::Wrong => Self::Wrong,
+        }
+    }
+}
+
+impl From<MarkName> for Mark {
+    fn from(mark: MarkName) -> Self {
+        match mark {
+            MarkName::Covered => Self::Covered,
+            MarkName::Partial => Self::Partial,
+            MarkName::Missed => Self::Missed,
+            MarkName::Wrong => Self::Wrong,
+        }
+    }
+}
+
+impl From<Rating> for RatingName {
+    fn from(rating: Rating) -> Self {
+        match rating {
+            Rating::Again => Self::Again,
+            Rating::Hard => Self::Hard,
+            Rating::Good => Self::Good,
+            Rating::Easy => Self::Easy,
+        }
+    }
+}
+
+impl From<RatingName> for Rating {
+    fn from(rating: RatingName) -> Self {
+        match rating {
+            RatingName::Again => Self::Again,
+            RatingName::Hard => Self::Hard,
+            RatingName::Good => Self::Good,
+            RatingName::Easy => Self::Easy,
+        }
+    }
+}
+
+/// The map as a pretty-printed JSON file, without review history.
 pub fn export(graph: &MapGraph) -> String {
+    export_with_reviews(graph, &[])
+}
+
+/// The map and its review history as a pretty-printed JSON file. Reviews go
+/// in oldest first. Only reviews of this map's concepts are written: ones
+/// of other maps, and of concepts that have since been deleted, are left
+/// out (nothing in a file could bring those concepts back).
+pub fn export_with_reviews(graph: &MapGraph, reviews: &[Review]) -> String {
     let map = graph.map();
+    let mut reviews: Vec<&Review> = reviews
+        .iter()
+        .filter(|r| r.map_id == map.id && graph.node(r.node_id).is_some())
+        .collect();
+    reviews.sort_by_key(|r| (r.finished, r.id));
     let file = File {
         format: FORMAT.to_string(),
         version: VERSION,
@@ -177,6 +297,29 @@ pub fn export(graph: &MapGraph) -> String {
                 updated: e.updated,
             })
             .collect(),
+        reviews: reviews
+            .into_iter()
+            .map(|r| ReviewRecord {
+                id: r.id,
+                concept: r.node_id,
+                started: r.started,
+                finished: r.finished,
+                answer: r.answer.clone(),
+                gave_up: r.gave_up,
+                rating: r.rating.into(),
+                marks: r
+                    .marks
+                    .iter()
+                    .map(|m| MarkRecord {
+                        key_point: m.key_point_id,
+                        text: m.text.clone(),
+                        mark: m.mark.into(),
+                    })
+                    .collect(),
+                created: r.created,
+                updated: r.updated,
+            })
+            .collect(),
     };
     let mut text =
         serde_json::to_string_pretty(&file).expect("strings, numbers and IDs always serialize");
@@ -184,9 +327,18 @@ pub fn export(graph: &MapGraph) -> String {
     text
 }
 
-/// Reads a file written by [`export`], with the IDs it contains. The map is
-/// checked like one loaded from the database (`MapGraph::from_parts`).
+/// Reads a file written by [`export`], with the IDs it contains, and drops
+/// any review history. The map is checked like one loaded from the database
+/// (`MapGraph::from_parts`).
 pub fn import(text: &str) -> Result<MapGraph, ImportError> {
+    import_with_reviews(text).map(|(graph, _)| graph)
+}
+
+/// Like [`import`], but also returns the file's reviews, in file order
+/// (oldest first). Each one must be of a concept in the file and have an ID
+/// of its own (`ReviewOfUnknownConcept`, `DuplicateReview`). Files before
+/// version 4 have none.
+pub fn import_with_reviews(text: &str) -> Result<(MapGraph, Vec<Review>), ImportError> {
     let header: Header = serde_json::from_str(text).map_err(ImportError::Syntax)?;
     if header.format.as_deref() != Some(FORMAT) {
         return Err(ImportError::NotAMap);
@@ -244,7 +396,40 @@ pub fn import(text: &str) -> Result<MapGraph, ImportError> {
             updated: l.updated,
         })
         .collect();
-    MapGraph::from_parts(map, nodes, edges).map_err(ImportError::Invalid)
+    let graph = MapGraph::from_parts(map, nodes, edges).map_err(ImportError::Invalid)?;
+
+    let mut seen = HashSet::new();
+    let mut reviews = Vec::with_capacity(file.reviews.len());
+    for r in file.reviews {
+        if graph.node(r.concept).is_none() {
+            return Err(ImportError::ReviewOfUnknownConcept(r.concept));
+        }
+        if !seen.insert(r.id) {
+            return Err(ImportError::DuplicateReview(r.id));
+        }
+        reviews.push(Review {
+            id: r.id,
+            map_id: graph.map().id,
+            node_id: r.concept,
+            started: r.started,
+            finished: r.finished,
+            answer: r.answer,
+            gave_up: r.gave_up,
+            rating: r.rating.into(),
+            marks: r
+                .marks
+                .into_iter()
+                .map(|m| ReviewMark {
+                    key_point_id: m.key_point,
+                    text: m.text,
+                    mark: m.mark.into(),
+                })
+                .collect(),
+            created: r.created,
+            updated: r.updated,
+        });
+    }
+    Ok((graph, reviews))
 }
 
 #[cfg(test)]
@@ -253,6 +438,7 @@ mod tests {
 
     use super::*;
     use crate::model::LinkError;
+    use crate::review::Mark::{Covered, Missed, Wrong};
 
     /// Concepts a → b → c and a → c, with awkward notes and positions.
     fn sample() -> MapGraph {
@@ -296,7 +482,7 @@ mod tests {
     fn file_names_its_format_and_version() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["format"], "nella-map");
-        assert_eq!(value["version"], 3);
+        assert_eq!(value["version"], 4);
         assert_eq!(value["concepts"][0]["reference_locked"], false);
         assert_eq!(value["concepts"][1]["reference_locked"], true);
         assert_eq!(value["links"][0]["kind"], "requires");
@@ -325,8 +511,8 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
-        let text = r#"{"format": "nella-map", "version": 4, "something": "new"}"#;
-        assert!(matches!(import(text), Err(ImportError::NewerVersion(4))));
+        let text = r#"{"format": "nella-map", "version": 5, "something": "new"}"#;
+        assert!(matches!(import(text), Err(ImportError::NewerVersion(5))));
     }
 
     #[test]
@@ -447,6 +633,149 @@ mod tests {
         assert!(matches!(
             result,
             Err(ImportError::Invalid(LoadError::DuplicateId(_)))
+        ));
+    }
+
+    /// Two reviews of "Matrices" (two key points) in `sample()`, the second
+    /// a give-up with nothing written.
+    fn sample_reviews(g: &MapGraph) -> Vec<Review> {
+        let node = &g.nodes()[1];
+        let mut first = Review::new(
+            node,
+            1,
+            "A grid.\nRows × columns",
+            false,
+            &[Covered, Wrong],
+            Rating::Again,
+        )
+        .unwrap();
+        first.finished = 1_000;
+        let mut second =
+            Review::new(node, 2_000, "", true, &[Missed, Missed], Rating::Again).unwrap();
+        second.finished = 3_000;
+        vec![first, second]
+    }
+
+    #[test]
+    fn reviews_round_trip_oldest_first() {
+        let g = sample();
+        let reviews = sample_reviews(&g);
+        // Given newest first, as the database returns them.
+        let given: Vec<Review> = reviews.iter().rev().cloned().collect();
+        let (back, got) = import_with_reviews(&export_with_reviews(&g, &given)).unwrap();
+        assert_eq!(back, g);
+        assert_eq!(got, reviews);
+    }
+
+    #[test]
+    fn review_fields_are_written_by_name() {
+        let g = sample();
+        let reviews = sample_reviews(&g);
+        let value: Value = serde_json::from_str(&export_with_reviews(&g, &reviews)).unwrap();
+        let first = &value["reviews"][0];
+        assert_eq!(first["concept"], json!(g.nodes()[1].id));
+        assert_eq!(first["rating"], "again");
+        assert_eq!(first["gave_up"], false);
+        assert_eq!(first["marks"][0]["mark"], "covered");
+        assert_eq!(first["marks"][1]["mark"], "wrong");
+        assert_eq!(
+            first["marks"][1]["text"],
+            "Columns are \"images\" of the basis"
+        );
+        assert_eq!(value["reviews"][1]["gave_up"], true);
+    }
+
+    #[test]
+    fn plain_export_has_no_reviews_and_import_drops_them() {
+        let g = sample();
+        let value: Value = serde_json::from_str(&export(&g)).unwrap();
+        assert_eq!(value["reviews"], json!([]));
+        let with = export_with_reviews(&g, &sample_reviews(&g));
+        assert_eq!(import(&with).unwrap(), g);
+    }
+
+    #[test]
+    fn reviews_of_other_maps_or_deleted_concepts_are_not_exported() {
+        let mut g = sample();
+        let mut reviews = sample_reviews(&g);
+        // A review of a concept that was deleted afterwards.
+        let gone = g.add_node("Gone", 0., 0.);
+        g.add_key_point(gone, "x").unwrap();
+        let gone_review = Review::new(
+            g.node(gone).unwrap(),
+            1,
+            "a",
+            false,
+            &[Covered],
+            Rating::Good,
+        )
+        .unwrap();
+        reviews.push(gone_review);
+        g.remove_node(gone);
+        // A review of another map.
+        let mut other = reviews[0].clone();
+        other.id = Uuid::now_v7();
+        other.map_id = Uuid::now_v7();
+        reviews.push(other);
+
+        let (_, got) = import_with_reviews(&export_with_reviews(&g, &reviews)).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|r| r.node_id == g.nodes()[1].id));
+    }
+
+    /// A file written before reviews were in the format: version 3, no
+    /// `reviews` field.
+    #[test]
+    fn version_3_file_is_read_without_reviews() {
+        let g = sample();
+        let mut value: Value = serde_json::from_str(&export(&g)).unwrap();
+        value["version"] = json!(3);
+        value.as_object_mut().unwrap().remove("reviews");
+        let (back, reviews) = import_with_reviews(&value.to_string()).unwrap();
+        assert_eq!(back, g);
+        assert!(reviews.is_empty());
+    }
+
+    #[test]
+    fn review_of_an_unknown_concept_is_refused() {
+        let g = sample();
+        let mut value: Value =
+            serde_json::from_str(&export_with_reviews(&g, &sample_reviews(&g))).unwrap();
+        let stranger = Uuid::now_v7();
+        value["reviews"][0]["concept"] = json!(stranger);
+        assert!(matches!(
+            import_with_reviews(&value.to_string()),
+            Err(ImportError::ReviewOfUnknownConcept(id)) if id == stranger
+        ));
+    }
+
+    #[test]
+    fn two_reviews_with_one_id_are_refused() {
+        let g = sample();
+        let mut value: Value =
+            serde_json::from_str(&export_with_reviews(&g, &sample_reviews(&g))).unwrap();
+        value["reviews"][1]["id"] = value["reviews"][0]["id"].clone();
+        assert!(matches!(
+            import_with_reviews(&value.to_string()),
+            Err(ImportError::DuplicateReview(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_rating_or_mark_is_a_syntax_error() {
+        let g = sample();
+        let text = export_with_reviews(&g, &sample_reviews(&g));
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["reviews"][0]["rating"] = json!("perfect");
+        assert!(matches!(
+            import_with_reviews(&value.to_string()),
+            Err(ImportError::Syntax(_))
+        ));
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["reviews"][0]["marks"][0]["mark"] = json!("maybe");
+        assert!(matches!(
+            import_with_reviews(&value.to_string()),
+            Err(ImportError::Syntax(_))
         ));
     }
 }

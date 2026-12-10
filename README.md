@@ -65,7 +65,10 @@ Each saved review is kept with your answer and marks.
 **History** in the panel lists the past reviews of the concept, newest first, with each rating, answer and mark.
 nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time, and never sooner than a day after the last one.
 The panel shows when the concept is due and about how likely you are to recall it now.
-Reviews are saved in the database but not in the JSON export, so an exported map does not carry its review history.
+The JSON export carries the review history, so a backup restores it.
+A JSON file whose map is already in nella is imported as a copy with no history.
+Reviews of concepts that have been deleted are not exported.
+CSV and Markdown carry no reviews.
 Deleting a map deletes its reviews.
 
 Under **Settings…**, **Allow pasting into review answers** is off by default, so the answer has to come from memory.

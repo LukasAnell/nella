@@ -8,6 +8,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use nella_core::exchange::{csv, json, outline};
 use nella_core::model::MapGraph;
+use nella_core::review::Review;
 
 use super::{Editor, OpenMap, report};
 
@@ -41,7 +42,9 @@ impl Editor {
     /// Reads `path` as a new map (format by file extension), saves it and
     /// opens it. A map sharing any ID with the database (e.g. the backup of
     /// a map that still exists) comes in as a copy with new IDs, since
-    /// saving it as is would take over the other map's records.
+    /// saving it as is would take over the other map's records. A JSON file's
+    /// review history is restored with the map, but not into a copy (a copy
+    /// starts fresh).
     fn import_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let file = path.file_name().map_or_else(
             || path.display().to_string(),
@@ -50,22 +53,32 @@ impl Editor {
         let imported = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|text| read_map(path, &text));
-        let mut graph = match imported {
-            Ok(graph) => graph,
+        let (mut graph, mut reviews) = match imported {
+            Ok(imported) => imported,
             Err(e) => {
                 report(window, cx, format!("Couldn't import {file}: {e}."));
                 return;
             }
         };
-        match self.store.uses_any_id(&graph) {
+        let taken = self
+            .store
+            .uses_any_id(&graph)
+            .and_then(|map| Ok(map || self.store.uses_any_review_id(&reviews)?));
+        match taken {
             Ok(false) => {}
             Ok(true) => {
                 graph = graph.duplicate(format!("{} (copy)", graph.map().name));
+                let note = if reviews.is_empty() {
+                    ""
+                } else {
+                    ", without its review history"
+                };
+                reviews.clear();
                 report(
                     window,
                     cx,
                     Notification::info(format!(
-                        "This map is already in nella, so it was imported as a copy: \"{}\".",
+                        "This map is already in nella, so it was imported as a copy{note}: \"{}\".",
                         graph.map().name
                     )),
                 );
@@ -75,9 +88,21 @@ impl Editor {
                 return;
             }
         }
-        if let Err(e) = self.store.save_map(&graph) {
+        if let Err(e) = self.store.import_map(&graph, &reviews) {
             report(window, cx, format!("Couldn't save the imported map: {e}"));
             return;
+        }
+        if !reviews.is_empty() {
+            report(
+                window,
+                cx,
+                Notification::success(format!(
+                    "Imported \"{}\" with {} saved review{}.",
+                    graph.map().name,
+                    reviews.len(),
+                    if reviews.len() == 1 { "" } else { "s" }
+                )),
+            );
         }
         self.open = Some(OpenMap::new(graph));
         self.load_list(window, cx);
@@ -98,7 +123,17 @@ impl Editor {
             return;
         };
         let (text, extension) = match format {
-            ExportFormat::Json => (Ok(json::export(&open.graph)), "json"),
+            ExportFormat::Json => {
+                // The review history goes into the file with the map.
+                let reviews = match self.store.reviews_for_map(open.graph.map().id) {
+                    Ok(reviews) => reviews,
+                    Err(e) => {
+                        report(window, cx, format!("Couldn't read the reviews: {e}"));
+                        return;
+                    }
+                };
+                (Ok(json::export_with_reviews(&open.graph, &reviews)), "json")
+            }
             ExportFormat::Csv => (csv::export(&open.graph), "csv"),
         };
         let text = match text {
@@ -147,9 +182,10 @@ pub(super) enum ExportFormat {
     Csv,
 }
 
-/// A file's text as a map, read by the file's extension. JSON keeps the
-/// map's name; other formats name it after the file.
-fn read_map(path: &Path, text: &str) -> Result<MapGraph, String> {
+/// A file's text as a map and its review history, read by the file's
+/// extension. JSON keeps the map's name and its reviews; other formats name
+/// the map after the file and have no reviews.
+fn read_map(path: &Path, text: &str) -> Result<(MapGraph, Vec<Review>), String> {
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -159,9 +195,13 @@ fn read_map(path: &Path, text: &str) -> Result<MapGraph, String> {
         |s| s.to_string_lossy().into_owned(),
     );
     match extension.as_deref() {
-        Some("json") => json::import(text).map_err(|e| e.to_string()),
-        Some("csv") => csv::import(text, name).map_err(|e| e.to_string()),
-        Some("md" | "markdown") => outline::import(text, name).map_err(|e| e.to_string()),
+        Some("json") => json::import_with_reviews(text).map_err(|e| e.to_string()),
+        Some("csv") => csv::import(text, name)
+            .map(|graph| (graph, Vec::new()))
+            .map_err(|e| e.to_string()),
+        Some("md" | "markdown") => outline::import(text, name)
+            .map(|graph| (graph, Vec::new()))
+            .map_err(|e| e.to_string()),
         _ => Err("nella can import .json, .csv and .md (Markdown outline) files".to_string()),
     }
 }

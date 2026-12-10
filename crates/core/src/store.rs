@@ -488,6 +488,39 @@ impl Store {
         Ok(false)
     }
 
+    /// Whether any of `reviews` has an ID that is already in the database.
+    /// Check this too before [`import_map`](Self::import_map): a review
+    /// whose ID is taken can't be added.
+    pub fn uses_any_review_id(&self, reviews: &[Review]) -> Result<bool, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT EXISTS(SELECT 1 FROM reviews WHERE id = ?1)")?;
+        for review in reviews {
+            if stmt.query_row(params![review.id.as_bytes()], |row| row.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Saves a map that came from outside together with its review history.
+    /// For a map that is new to the database (see
+    /// [`uses_any_id`](Self::uses_any_id) and
+    /// [`uses_any_review_id`](Self::uses_any_review_id)). If a review can't
+    /// be saved the map is deleted again, with the reviews already added, so
+    /// a failed import leaves nothing behind (best effort: if that delete
+    /// fails too, the original error is still the one returned).
+    pub fn import_map(&mut self, graph: &MapGraph, reviews: &[Review]) -> Result<(), StoreError> {
+        self.save_map(graph)?;
+        for review in reviews {
+            if let Err(e) = self.add_review(review) {
+                let _ = self.delete_map(graph.map().id);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes the map with all its nodes and links. Returns `false` if there
     /// was no such map.
     pub fn delete_map(&self, id: Uuid) -> Result<bool, StoreError> {
@@ -1166,5 +1199,47 @@ mod tests {
         assert!(store.load_map(map_id).unwrap().is_some());
         assert!(store.reviews_for_node(node_id).unwrap().is_empty());
         assert_eq!(count(&store, "reviews"), 0);
+    }
+
+    #[test]
+    fn uses_any_review_id_finds_a_saved_review() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let review = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
+        assert!(!store.uses_any_review_id(&[]).unwrap());
+        assert!(!store.uses_any_review_id(&[review.clone()]).unwrap());
+        store.add_review(&review).unwrap();
+        assert!(store.uses_any_review_id(&[review]).unwrap());
+    }
+
+    #[test]
+    fn import_map_saves_the_map_and_its_reviews() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        let first = review_of(&g, &[Mark::Covered, Mark::Wrong], Rating::Again);
+        let second = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
+        store
+            .import_map(&g, &[first.clone(), second.clone()])
+            .unwrap();
+        assert_eq!(store.load_map(g.map().id).unwrap(), Some(g.clone()));
+        let mut saved = store.reviews_for_map(g.map().id).unwrap();
+        saved.sort_by_key(|r| r.id);
+        let mut expected = [first, second];
+        expected.sort_by_key(|r| r.id);
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn a_failed_import_leaves_no_map_behind() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        let review = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
+        // The same review twice: the second insert hits the used ID.
+        assert!(store.import_map(&g, &[review.clone(), review]).is_err());
+        assert_eq!(count(&store, "maps"), 0);
+        assert_eq!(count(&store, "nodes"), 0);
+        assert_eq!(count(&store, "reviews"), 0);
+        assert_eq!(count(&store, "review_marks"), 0);
     }
 }
