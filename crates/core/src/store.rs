@@ -1208,7 +1208,11 @@ mod tests {
         store.save_map(&g).unwrap();
         let review = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
         assert!(!store.uses_any_review_id(&[]).unwrap());
-        assert!(!store.uses_any_review_id(&[review.clone()]).unwrap());
+        assert!(
+            !store
+                .uses_any_review_id(std::slice::from_ref(&review))
+                .unwrap()
+        );
         store.add_review(&review).unwrap();
         assert!(store.uses_any_review_id(&[review]).unwrap());
     }
