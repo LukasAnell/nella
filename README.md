@@ -44,6 +44,11 @@ Generate sends the concept's title, the map's name and the titles of the concept
 On Google's free tier, Google may use what you send.
 If the concept already has a reference or key points, nella asks before replacing them, and one **Undo** brings the old text back until you open another map.
 
+**Lock reference**, next to the reference heading, protects a reference you are happy with.
+While it is locked, the reference and key points can be selected and copied but not changed, and Generate and the key-point buttons are off.
+Unlock it with the same button; **Undo** and **Redo** cover locking too.
+The lock is saved with the map and kept by JSON export, import and Duplicate.
+
 ## Import and export
 
 | Format           | Import | Export | Notes                        |
