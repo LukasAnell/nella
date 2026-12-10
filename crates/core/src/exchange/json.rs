@@ -13,8 +13,9 @@ use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Millis, N
 const FORMAT: &str = "nella-map";
 /// The file version this build writes, and the newest it reads. Version 2
 /// added each concept's `reference` and `key_points`; version 1 files are
-/// still read, with those left empty.
-const VERSION: u32 = 2;
+/// still read, with those left empty. Version 3 added `reference_locked`;
+/// older files are read with every reference unlocked.
+const VERSION: u32 = 3;
 
 /// Why a file couldn't be imported.
 #[derive(Debug)]
@@ -90,6 +91,9 @@ struct Concept {
     /// Missing in version 1 files.
     #[serde(default)]
     key_points: Vec<KeyPointRecord>,
+    /// Missing in version 1 and 2 files.
+    #[serde(default)]
+    reference_locked: bool,
     x: f32,
     y: f32,
     created: Millis,
@@ -152,6 +156,7 @@ pub fn export(graph: &MapGraph) -> String {
                         updated: k.updated,
                     })
                     .collect(),
+                reference_locked: n.reference_locked,
                 x: n.x,
                 y: n.y,
                 created: n.created,
@@ -217,8 +222,7 @@ pub fn import(text: &str) -> Result<MapGraph, ImportError> {
                     updated: k.updated,
                 })
                 .collect(),
-            // Not in the file format yet (a later commit adds it).
-            reference_locked: false,
+            reference_locked: c.reference_locked,
             x: c.x,
             y: c.y,
             created: c.created,
@@ -261,6 +265,7 @@ mod tests {
         g.add_key_point(b, "Rows × columns").unwrap();
         g.add_key_point(b, "Columns are \"images\" of the basis")
             .unwrap();
+        g.set_reference_locked(b, true);
         g.add_requires(a, b).unwrap();
         g.add_requires(b, c).unwrap();
         g.add_requires(a, c).unwrap();
@@ -291,7 +296,9 @@ mod tests {
     fn file_names_its_format_and_version() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["format"], "nella-map");
-        assert_eq!(value["version"], 2);
+        assert_eq!(value["version"], 3);
+        assert_eq!(value["concepts"][0]["reference_locked"], false);
+        assert_eq!(value["concepts"][1]["reference_locked"], true);
         assert_eq!(value["links"][0]["kind"], "requires");
     }
 
@@ -318,8 +325,33 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
-        let text = r#"{"format": "nella-map", "version": 3, "something": "new"}"#;
-        assert!(matches!(import(text), Err(ImportError::NewerVersion(3))));
+        let text = r#"{"format": "nella-map", "version": 4, "something": "new"}"#;
+        assert!(matches!(import(text), Err(ImportError::NewerVersion(4))));
+    }
+
+    #[test]
+    fn the_reference_lock_survives_the_round_trip() {
+        let back = import(&export(&sample())).unwrap();
+        let locked: Vec<bool> = back.nodes().iter().map(|n| n.reference_locked).collect();
+        assert_eq!(locked, [false, true, false]);
+    }
+
+    /// A file written before the locked reference: version 2, no such field.
+    #[test]
+    fn version_2_file_is_read_with_unlocked_references() {
+        let g = import_edited(|v| {
+            v["version"] = json!(2);
+            for concept in v["concepts"].as_array_mut().unwrap() {
+                concept.as_object_mut().unwrap().remove("reference_locked");
+            }
+        })
+        .unwrap();
+        assert!(g.nodes().iter().all(|n| !n.reference_locked));
+        assert_eq!(g.nodes()[1].key_points.len(), 2);
+        assert_eq!(
+            g.nodes()[1].reference,
+            "A grid of numbers.\nIt represents a linear map."
+        );
     }
 
     #[test]
