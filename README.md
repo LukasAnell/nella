@@ -18,6 +18,9 @@ Maps are saved automatically to `~/.local/share/nella/nella.db`.
 
 A map is a set of concepts joined by links.
 A link points from a prerequisite to the concept that needs it; cycles are not allowed.
+A **related** link (dashed, no arrow) joins two concepts that are easy to mix up; it never locks anything.
+Drag from the grey dot on a concept's right side onto the other concept.
+Two concepts have at most one link between them, of either kind.
 
 | Action      | How                                                |
 | ----------- | -------------------------------------------------- |

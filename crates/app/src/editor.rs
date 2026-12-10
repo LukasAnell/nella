@@ -18,7 +18,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
 use nella_core::layout::{self, LayoutError, Spacing};
-use nella_core::model::{Map, MapGraph};
+use nella_core::model::{EdgeKind, Map, MapGraph};
 use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
 use nella_core::skill_tree::{self, Standing};
@@ -65,9 +65,12 @@ enum Drag {
         end: Pos,
         base: HashSet<Uuid>,
     },
-    /// Dragging a requires-link out of concept `from`'s handle. `to` is the
-    /// pointer (graph units); `target` the other concept under it, if any.
+    /// Dragging a link out of concept `from`'s handle: a requires-link from
+    /// the one under the concept, a related link from the one on its right
+    /// (`kind`). `to` is the pointer (graph units); `target` the other
+    /// concept under it, if any.
     Link {
+        kind: EdgeKind,
         from: Uuid,
         to: Pos,
         target: Option<Uuid>,
@@ -974,10 +977,13 @@ impl Editor {
             .handle_owners()
             .into_iter()
             .filter_map(|id| open.graph.node(id))
-            .find(|node| graph_view::on_handle(node, at, open.viewport.zoom));
-        if let Some(node) = handle {
+            .find_map(|node| {
+                graph_view::handle_at(node, at, open.viewport.zoom).map(|kind| (node.id, kind))
+            });
+        if let Some((from, kind)) = handle {
             open.drag = Some(Drag::Link {
-                from: node.id,
+                kind,
+                from,
                 to: at,
                 target: None,
             });
@@ -1041,12 +1047,12 @@ impl Editor {
             return;
         }
         let at = open.viewport.to_graph(origin, event.position);
-        // The handle sticks out below its concept: keep that concept hovered
-        // while the pointer is on it, or the handle would vanish.
+        // The handles stick out of their concept: keep that concept hovered
+        // while the pointer is on one, or the handle would vanish.
         let on_its_handle = open
             .hovered
             .and_then(|id| open.graph.node(id))
-            .is_some_and(|node| graph_view::on_handle(node, at, open.viewport.zoom));
+            .is_some_and(|node| graph_view::handle_at(node, at, open.viewport.zoom).is_some());
         let hovered = if on_its_handle {
             open.hovered
         } else {
@@ -1116,7 +1122,9 @@ impl Editor {
                 nodes.extend(graph_view::nodes_in_box(&open.graph, *start, *end));
                 open.selected = Selection { nodes, link: None };
             }
-            Some(Drag::Link { from, to, target }) => {
+            Some(Drag::Link {
+                from, to, target, ..
+            }) => {
                 let at = open.viewport.to_graph(origin, event.position);
                 *to = at;
                 *target = graph_view::hit_test(&open.graph, &open.selected.nodes, at)
@@ -1165,13 +1173,20 @@ impl Editor {
                 }
             }
             Drag::Link {
+                kind,
                 from,
                 target: Some(to),
                 ..
-            } => match open.history.add_requires(&mut open.graph, from, to) {
-                Ok(_) => self.save_open(window, cx),
-                Err(e) => report(window, cx, format!("Can't link these concepts: {e}.")),
-            },
+            } => {
+                let added = match kind {
+                    EdgeKind::Requires => open.history.add_requires(&mut open.graph, from, to),
+                    EdgeKind::Related => open.history.add_related(&mut open.graph, from, to),
+                };
+                match added {
+                    Ok(_) => self.save_open(window, cx),
+                    Err(e) => report(window, cx, format!("Can't link these concepts: {e}.")),
+                }
+            }
             Drag::Link { target: None, .. } | Drag::Pan { .. } | Drag::SelectBox { .. } => {}
         }
         cx.notify();
@@ -1224,10 +1239,22 @@ impl Editor {
             selected_link: open.selected.link,
             handles: open.handle_owners(),
             link: match &open.drag {
-                Some(Drag::Link { from, to, target }) => Some(LinkPreview {
+                Some(Drag::Link {
+                    kind,
+                    from,
+                    to,
+                    target,
+                }) => Some(LinkPreview {
+                    kind: *kind,
                     from: *from,
                     to: *to,
-                    target: target.map(|t| (t, open.graph.check_requires(*from, t).is_ok())),
+                    target: target.map(|t| {
+                        let check = match kind {
+                            EdgeKind::Requires => open.graph.check_requires(*from, t),
+                            EdgeKind::Related => open.graph.check_related(*from, t),
+                        };
+                        (t, check.is_ok())
+                    }),
                 }),
                 _ => None,
             },

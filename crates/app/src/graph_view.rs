@@ -9,7 +9,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 /// A point in graph space (unzoomed, unpanned), as stored on nodes.
 pub use nella_core::layout::Pos;
-use nella_core::model::{MapGraph, Node};
+use nella_core::model::{EdgeKind, MapGraph, Node};
 use nella_core::skill_tree::{Standing, State};
 
 /// Node size in graph units; the same as `layout::Spacing::default()`.
@@ -19,7 +19,7 @@ pub const NODE_H: f32 = 36.;
 /// titles are cut off with "…".
 const TITLE_PADDING: f32 = 8.;
 const ARROW: f32 = 8.;
-/// Radius of the link handle (on the hovered or selected concept), in graph
+/// Radius of the link handles (on the hovered or selected concept), in graph
 /// units.
 const HANDLE_R: f32 = 5.;
 /// The handle can be grabbed this far from its centre, in pixels, so it
@@ -29,6 +29,10 @@ const HANDLE_GRAB: f32 = 8.;
 const LINK_GRAB: f32 = 6.;
 /// Straight pieces a link's curve is split into for hit-testing.
 const LINK_SAMPLES: usize = 24;
+/// A related link is drawn as dashes this long, with gaps this long, in
+/// graph units.
+const DASH: f32 = 6.;
+const DASH_GAP: f32 = 4.;
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 3.;
 
@@ -118,16 +122,35 @@ fn handle_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y + NODE_H)
 }
 
+/// Where a concept's related-link handle sits: the middle of its right edge.
+fn related_handle_center(x: f32, y: f32) -> Pos {
+    (x + NODE_W, y + NODE_H / 2.)
+}
+
+/// The middle of a concept, where a related link is drawn from and to (the
+/// concept paints over the part inside it).
+fn node_center(x: f32, y: f32) -> Pos {
+    (x + NODE_W / 2., y + NODE_H / 2.)
+}
+
 /// Where links into a concept end: the middle of its top edge.
 fn top_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y)
 }
 
-/// Whether a graph-space point is on the link handle of `node`.
-pub fn on_handle(node: &Node, (x, y): Pos, zoom: f32) -> bool {
-    let (hx, hy) = handle_center(node.x, node.y);
+/// Which link handle of `node` a graph-space point is on, if any: the one
+/// under the concept starts a requires-link, the one on its right a related
+/// link.
+pub fn handle_at(node: &Node, (x, y): Pos, zoom: f32) -> Option<EdgeKind> {
     let reach = HANDLE_R.max(HANDLE_GRAB / zoom);
-    (x - hx).powi(2) + (y - hy).powi(2) <= reach * reach
+    let near = |(hx, hy): Pos| (x - hx).powi(2) + (y - hy).powi(2) <= reach * reach;
+    if near(handle_center(node.x, node.y)) {
+        Some(EdgeKind::Requires)
+    } else if near(related_handle_center(node.x, node.y)) {
+        Some(EdgeKind::Related)
+    } else {
+        None
+    }
 }
 
 /// The curve a link is drawn along, from `from` (bottom of the
@@ -162,8 +185,8 @@ fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
 }
 
 /// The link under a graph-space point: within a few pixels of its curve or
-/// arrow. Later links win, as they paint on top. Call after [`hit_test`]:
-/// nodes paint over links.
+/// arrow (a related link: of its line). Later links win, as they paint on
+/// top. Call after [`hit_test`]: nodes paint over links.
 pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
     let reach = LINK_GRAB / zoom;
     graph
@@ -174,6 +197,10 @@ pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
             let (Some(a), Some(b)) = (graph.node(edge.from_node), graph.node(edge.to_node)) else {
                 return false;
             };
+            if edge.kind == EdgeKind::Related {
+                return distance_to_segment(at, node_center(a.x, a.y), node_center(b.x, b.y))
+                    <= reach;
+            }
             let to = top_center(b.x, b.y);
             let curve = link_curve(handle_center(a.x, a.y), to);
             let points: Vec<Pos> = (0..=LINK_SAMPLES)
@@ -189,7 +216,9 @@ pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
 
 /// A link being dragged out of a concept's handle.
 pub struct LinkPreview {
-    /// The prerequisite the drag started from.
+    /// Which handle the drag started from.
+    pub kind: EdgeKind,
+    /// The concept the drag started from: the prerequisite of a requires-link.
     pub from: Uuid,
     /// The pointer, in graph space.
     pub to: Pos,
@@ -246,6 +275,7 @@ impl Colors {
 
 /// A [`LinkPreview`] with nodes as indices into [`Scene::positions`].
 struct ScenePreview {
+    kind: EdgeKind,
     from: usize,
     to: Pos,
     target: Option<(usize, bool)>,
@@ -256,8 +286,9 @@ struct ScenePreview {
 pub struct Scene {
     titles: Vec<SharedString>,
     positions: Vec<Pos>,
-    /// `(prerequisite, dependent)` as indices into `positions`.
-    edges: Vec<(usize, usize)>,
+    /// `(prerequisite, dependent)` as indices into `positions`; for a related
+    /// link, its two ends.
+    edges: Vec<(usize, usize, EdgeKind)>,
     viewport: Viewport,
     hovered: Option<usize>,
     /// Per node, in `positions` order.
@@ -286,6 +317,7 @@ impl Scene {
         let find = |id: Option<Uuid>| id.and_then(|id| index.get(&id).copied());
         let link = marks.link.as_ref().and_then(|link| {
             Some(ScenePreview {
+                kind: link.kind,
                 from: find(Some(link.from))?,
                 to: link.to,
                 target: link
@@ -303,7 +335,7 @@ impl Scene {
             if marks.selected_link == Some(edge.id) {
                 selected_link = Some(edges.len());
             }
-            edges.push((a, b));
+            edges.push((a, b, edge.kind));
         }
         Self {
             titles: graph
@@ -376,6 +408,36 @@ impl Scene {
         }
     }
 
+    /// A related link: a dashed straight line between two points in graph
+    /// space, without an arrowhead.
+    fn paint_dashed(
+        &self,
+        origin: Point<Pixels>,
+        (from, to): (Pos, Pos),
+        color: Hsla,
+        width: f32,
+        window: &mut Window,
+    ) {
+        let view = self.viewport;
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length <= f32::EPSILON {
+            return;
+        }
+        let at = |d: f32| (from.0 + dx * d / length, from.1 + dy * d / length);
+        let mut start = 0.;
+        while start < length {
+            let end = (start + DASH).min(length);
+            let mut dash = PathBuilder::stroke(px(width * view.zoom));
+            dash.move_to(view.to_screen(origin, at(start)));
+            dash.line_to(view.to_screen(origin, at(end)));
+            if let Ok(path) = dash.build() {
+                window.paint_path(path, color);
+            }
+            start += DASH + DASH_GAP;
+        }
+    }
+
     /// Paints links, then nodes on top, then the selection box, a link
     /// being dragged and the link handle. An empty map paints nothing.
     pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -384,7 +446,7 @@ impl Scene {
         let z = view.zoom;
         let active = |n: usize| self.hovered == Some(n) || self.selected[n];
 
-        for (k, &(a, b)) in self.edges.iter().enumerate() {
+        for (k, &(a, b, kind)) in self.edges.iter().enumerate() {
             let (ax, ay) = self.positions[a];
             let (bx, by) = self.positions[b];
             let (color, width) = if self.selected_link == Some(k) {
@@ -394,8 +456,13 @@ impl Scene {
             } else {
                 (self.colors.edge, 1.25)
             };
-            let ends = (handle_center(ax, ay), top_center(bx, by));
-            self.paint_link(origin, ends, color, width, window);
+            if kind == EdgeKind::Related {
+                let ends = (node_center(ax, ay), node_center(bx, by));
+                self.paint_dashed(origin, ends, color, width, window);
+            } else {
+                let ends = (handle_center(ax, ay), top_center(bx, by));
+                self.paint_link(origin, ends, color, width, window);
+            }
         }
 
         let font = window.text_style().font();
@@ -528,35 +595,56 @@ impl Scene {
             ));
         }
 
-        // A link being dragged: snaps to the top of an allowed target, red
-        // over a refused one, otherwise follows the pointer.
+        // A link being dragged: snaps to an allowed target, red over a
+        // refused one, otherwise follows the pointer.
         if let Some(link) = &self.link {
             let (fx, fy) = self.positions[link.from];
+            let related = link.kind == EdgeKind::Related;
             let (end, color) = match link.target {
                 Some((target, true)) => {
                     let (tx, ty) = self.positions[target];
-                    (top_center(tx, ty), self.colors.accent)
+                    let end = if related {
+                        node_center(tx, ty)
+                    } else {
+                        top_center(tx, ty)
+                    };
+                    (end, self.colors.accent)
                 }
                 Some((_, false)) => (link.to, self.colors.danger),
                 None => (link.to, self.colors.edge),
             };
-            self.paint_link(origin, (handle_center(fx, fy), end), color, 2., window);
+            if related {
+                let ends = (related_handle_center(fx, fy), end);
+                self.paint_dashed(origin, ends, color, 2., window);
+            } else {
+                self.paint_link(origin, (handle_center(fx, fy), end), color, 2., window);
+            }
         }
 
-        // The handles to drag links from; while linking, only the source's.
-        let handles = match &self.link {
-            Some(link) => vec![link.from],
-            None => self.handles.clone(),
+        // The handles to drag links from; while linking, only the one the
+        // drag started from. The one under a concept (accent colour) makes a
+        // requires-link, the muted one on its right a related link.
+        let handles: Vec<(usize, EdgeKind)> = match &self.link {
+            Some(link) => vec![(link.from, link.kind)],
+            None => self
+                .handles
+                .iter()
+                .flat_map(|&n| [(n, EdgeKind::Requires), (n, EdgeKind::Related)])
+                .collect(),
         };
-        for n in handles {
+        for (n, kind) in handles {
             let (nx, ny) = self.positions[n];
             let r = HANDLE_R * z;
-            let center = view.to_screen(origin, handle_center(nx, ny));
-            let corner = point(center.x - px(r), center.y - px(r));
+            let (at, fill) = match kind {
+                EdgeKind::Requires => (handle_center(nx, ny), self.colors.accent),
+                EdgeKind::Related => (related_handle_center(nx, ny), self.colors.edge),
+            };
+            let centre = view.to_screen(origin, at);
+            let corner = point(centre.x - px(r), centre.y - px(r));
             window.paint_quad(quad(
                 Bounds::new(corner, size(px(2. * r), px(2. * r))),
                 px(r),
-                self.colors.accent,
+                fill,
                 px(1.5),
                 self.colors.background,
                 BorderStyle::Solid,
