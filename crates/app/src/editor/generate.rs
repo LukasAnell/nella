@@ -12,12 +12,6 @@ use nella_core::model::MapGraph;
 
 use super::{Editor, report};
 
-/// Environment variable with the Gemini API key. Never stored by nella.
-const KEY_VAR: &str = "GEMINI_API_KEY";
-/// Environment variable with the Gemini model name (names change often, so
-/// there is no default).
-const MODEL_VAR: &str = "NELLA_GEMINI_MODEL";
-
 /// A generation in progress for one concept. Dropped (and so its answer
 /// ignored) with the map when another one is opened.
 pub(super) struct Generating {
@@ -75,19 +69,15 @@ impl Editor {
     /// Starts the request for `node` on a background thread; `apply_generated`
     /// takes the answer from there.
     fn start_generate(&mut self, node: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(model) = std::env::var(MODEL_VAR)
-            .ok()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-        else {
+        let (Some(key), Some(model)) = (self.gemini_api_key(), self.gemini_model()) else {
             report(
                 window,
                 cx,
-                format!("Set {MODEL_VAR} to a Gemini model name, then restart nella."),
+                "Enter your Gemini API key and model name under Settings… (bottom of the maps \
+                 list) first.",
             );
             return;
         };
-        let key = std::env::var(KEY_VAR).ok();
         let Some(open) = &mut self.open else {
             return;
         };
@@ -100,7 +90,7 @@ impl Editor {
         // What was typed so far is a finished step.
         open.history.seal();
 
-        let provider = GeminiProvider::new(key, model);
+        let provider = GeminiProvider::new(Some(key), model);
         let answer = cx.background_spawn(async move { provider.generate(&request) });
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = answer.await;

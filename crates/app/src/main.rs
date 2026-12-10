@@ -19,6 +19,13 @@ fn db_path() -> Result<PathBuf, String> {
     Ok(dir.join("nella.db"))
 }
 
+/// The settings file: `$XDG_CONFIG_HOME/nella/settings.json`, usually
+/// `~/.config/nella/settings.json`. The folder is created when settings are
+/// saved. `None` if the config folder can't be found.
+fn settings_path() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("nella").join("settings.json"))
+}
+
 fn open_store() -> Result<Store, String> {
     let path = db_path()?;
     Store::open(&path).map_err(|e| format!("can't open {}: {e}", path.display()))
@@ -57,7 +64,7 @@ fn main() {
             };
             match open_store() {
                 Ok(store) => gpui_kit::open_window(options, cx, move |window, cx| {
-                    cx.new(|cx| Editor::new(store, window, cx))
+                    cx.new(|cx| Editor::new(store, settings_path(), window, cx))
                 })
                 .detach_and_log_err(cx),
                 Err(message) => gpui_kit::open_window(options, cx, move |_, cx| {

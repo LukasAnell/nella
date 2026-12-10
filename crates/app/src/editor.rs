@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -18,6 +19,7 @@ use nella_core::Uuid;
 use nella_core::history::History;
 use nella_core::layout::{self, LayoutError, Spacing};
 use nella_core::model::{Map, MapGraph};
+use nella_core::settings::Settings;
 use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
@@ -25,6 +27,7 @@ use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, S
 mod detail;
 mod files;
 mod generate;
+mod settings;
 
 use detail::Detail;
 use files::ExportFormat;
@@ -256,17 +259,43 @@ pub struct Editor {
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Keyboard focus of the canvas, so Delete reaches it.
     canvas_focus: FocusHandle,
+    /// The AI key and model, read from `settings_path` at startup.
+    settings: Settings,
+    /// The settings file; `None` if the app couldn't find a folder for it.
+    settings_path: Option<PathBuf>,
 }
 
 impl Editor {
     /// Lists the maps and opens the most recently changed one.
-    pub fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Store,
+        settings_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // A file that can't be read is not replaced until the user saves.
+        let settings = match &settings_path {
+            Some(path) => Settings::load(path).unwrap_or_else(|e| {
+                report(
+                    window,
+                    cx,
+                    format!(
+                        "Couldn't read {}: {e}. Saving the settings will replace it.",
+                        path.display()
+                    ),
+                );
+                Settings::default()
+            }),
+            None => Settings::default(),
+        };
         let mut editor = Self {
             store,
             maps: Vec::new(),
             open: None,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             canvas_focus: cx.focus_handle(),
+            settings,
+            settings_path,
         };
         if editor.load_list(window, cx) {
             editor.open_recent(window, cx);
@@ -1376,7 +1405,13 @@ impl Render for Editor {
                             )),
                     ),
             )
-            .child(SidebarMenu::new().children(items));
+            .child(SidebarMenu::new().children(items))
+            .footer(
+                Button::new("settings")
+                    .ghost()
+                    .label("Settings…")
+                    .on_click(cx.listener(|this, _, window, cx| this.settings_dialog(window, cx))),
+            );
 
         let main = match &self.open {
             Some(open) => self.graph_pane(open, cx).into_any_element(),
