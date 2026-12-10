@@ -27,6 +27,52 @@ pub struct Response {
     pub key_points: Vec<String>,
 }
 
+/// What the AI is asked to grade: one typed answer against a saved
+/// reference. Plain text again: no IDs, no `nella-core` types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GradeRequest {
+    /// The concept's title.
+    pub concept: String,
+    /// The map's name (the subject).
+    pub map: String,
+    /// The concept's reference explanation (what the key points came from).
+    pub reference: String,
+    /// The checklist, in the order the answer's grade must follow.
+    pub key_points: Vec<String>,
+    /// What the learner wrote from memory.
+    pub answer: String,
+}
+
+/// How one key point fared in the learner's answer. The same four marks as
+/// a self-grade; `nella-app` maps them onto `nella-core`'s `Mark`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The answer covers the point.
+    Covered,
+    /// The answer touches it, but only partly or vaguely.
+    Partly,
+    /// The answer does not mention it.
+    Missed,
+    /// The answer says something that contradicts it (a misconception).
+    Wrong,
+}
+
+/// The verdict on one key point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointGrade {
+    pub verdict: Verdict,
+    /// For [`Verdict::Wrong`]: a short note on what the answer got wrong.
+    /// `None` for every other verdict.
+    pub note: Option<String>,
+}
+
+/// The AI's grade of one answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grade {
+    /// One entry per key point of the request, in the same order.
+    pub points: Vec<PointGrade>,
+}
+
 /// Why a request failed. The variants are what the UI needs to tell apart
 /// ("set your API key" vs "try again later").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +106,7 @@ impl fmt::Display for AiError {
 
 impl std::error::Error for AiError {}
 
-/// An AI service that writes concept references.
+/// An AI service that writes concept references and grades answers.
 ///
 /// Blocking on purpose: this crate needs no async runtime, and the app runs
 /// the call on a background task so the window stays responsive. `Send +
@@ -68,4 +114,10 @@ impl std::error::Error for AiError {}
 /// task.
 pub trait Provider: Send + Sync {
     fn generate(&self, request: &Request) -> Result<Response, AiError>;
+
+    /// Grades `request.answer` against the key points. On success the grade
+    /// has exactly one entry per key point, in order; an implementation
+    /// that gets any other count back from the service must fail with
+    /// [`AiError::BadResponse`].
+    fn grade(&self, request: &GradeRequest) -> Result<Grade, AiError>;
 }
