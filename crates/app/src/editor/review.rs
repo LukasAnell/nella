@@ -1,0 +1,415 @@
+//! Reviews: explain a concept from memory, reveal its reference, mark each
+//! key point, pick a rating and save. The records, the suggested rating and
+//! the storage are in `nella_core` (`review`, `Store::add_review`); this
+//! module only holds what is on screen.
+//!
+//! The screen replaces the graph while it is open. It works on a copy of the
+//! concept taken at the start, so what you grade is what you were shown even
+//! if the concept changes meanwhile (a Generate answer arriving, say).
+
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::*;
+use nella_core::model::{Millis, Node, now_millis};
+use nella_core::review::{Mark, Rating, Review, suggest_rating};
+
+use super::{Editor, report};
+
+/// A review in progress. Dropped with the map when another one is opened.
+pub(super) struct Reviewing {
+    /// The concept as it was when the review started.
+    node: Node,
+    started: Millis,
+    stage: Stage,
+    /// What you type; read-only after the reveal.
+    answer: Entity<TextareaState>,
+    /// One per key point of `node`; `None` until you mark it.
+    marks: Vec<Option<Mark>>,
+    /// The rating you picked; `None` means take the suggestion.
+    rating: Option<Rating>,
+    /// "I don't know where to start" was pressed.
+    gave_up: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Only the concept's name is shown.
+    Explain,
+    /// The reference and the checklist are shown; marking and rating.
+    Reveal,
+}
+
+impl Reviewing {
+    /// All marks given, or `None` if one is still missing.
+    fn all_marks(&self) -> Option<Vec<Mark>> {
+        self.marks.iter().copied().collect()
+    }
+
+    /// What the marks suggest, once every key point is marked.
+    fn suggested(&self) -> Option<Rating> {
+        suggest_rating(&self.all_marks()?)
+    }
+
+    /// The rating that will be saved: Again after giving up, otherwise your
+    /// pick, otherwise the suggestion.
+    fn rating(&self) -> Option<Rating> {
+        if self.gave_up {
+            Some(Rating::Again)
+        } else {
+            self.rating.or_else(|| self.suggested())
+        }
+    }
+}
+
+fn rating_name(rating: Rating) -> &'static str {
+    match rating {
+        Rating::Again => "Again",
+        Rating::Hard => "Hard",
+        Rating::Good => "Good",
+        Rating::Easy => "Easy",
+    }
+}
+
+/// The four marks with their button label and tooltip.
+const MARKS: [(Mark, &str, &str); 4] = [
+    (Mark::Covered, "✓", "Covered it"),
+    (Mark::Partial, "~", "Partly, or vaguely"),
+    (Mark::Missed, "✗", "Missed it"),
+    (Mark::Wrong, "⚠", "Said something wrong"),
+];
+
+const RATINGS: [Rating; 4] = [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy];
+
+/// Width limit of the text column, in pixels.
+const COLUMN_WIDTH: f32 = 720.;
+
+impl Editor {
+    /// The panel's "Review" button: starts a review of the selected concept.
+    pub(super) fn start_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.review.is_some() {
+            return;
+        }
+        let Some(node) = open
+            .detail
+            .as_ref()
+            .and_then(|d| open.graph.node(d.node))
+            .cloned()
+        else {
+            return;
+        };
+        if node.key_points.is_empty() {
+            report(
+                window,
+                cx,
+                "This concept has no key points to grade against. Add some, or use Generate, first.",
+            );
+            return;
+        }
+        let answer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(8, 20)
+                .placeholder("Explain it from memory…")
+        });
+        answer.update(cx, |state, cx| state.focus(window, cx));
+        open.review = Some(Reviewing {
+            marks: vec![None; node.key_points.len()],
+            node,
+            started: now_millis(),
+            stage: Stage::Explain,
+            answer,
+            rating: None,
+            gave_up: false,
+        });
+        cx.notify();
+    }
+
+    /// "Show the reference": ends the explaining.
+    fn reveal(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = self.open.as_mut().and_then(|o| o.review.as_mut()) {
+            review.stage = Stage::Reveal;
+            cx.notify();
+        }
+    }
+
+    /// "I don't know where to start": an honest fail. Every point counts as
+    /// missed and the rating is Again; the reference is shown to study.
+    fn give_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = self.open.as_mut().and_then(|o| o.review.as_mut()) {
+            review.gave_up = true;
+            review.marks.fill(Some(Mark::Missed));
+            review.stage = Stage::Reveal;
+            cx.notify();
+        }
+    }
+
+    fn set_mark(&mut self, point: usize, mark: Mark, cx: &mut Context<Self>) {
+        if let Some(review) = self.open.as_mut().and_then(|o| o.review.as_mut())
+            && !review.gave_up
+            && let Some(slot) = review.marks.get_mut(point)
+        {
+            *slot = Some(mark);
+            cx.notify();
+        }
+    }
+
+    fn set_rating(&mut self, rating: Rating, cx: &mut Context<Self>) {
+        if let Some(review) = self.open.as_mut().and_then(|o| o.review.as_mut())
+            && !review.gave_up
+        {
+            review.rating = Some(rating);
+            cx.notify();
+        }
+    }
+
+    /// Leaves the review screen without saving.
+    fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open {
+            open.review = None;
+        }
+        self.canvas_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// "Cancel": asks first if there is anything to lose.
+    fn cancel_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = self.open.as_ref().and_then(|o| o.review.as_ref()) else {
+            return;
+        };
+        let nothing_to_lose =
+            review.stage == Stage::Explain && review.answer.read(cx).value().trim().is_empty();
+        if nothing_to_lose {
+            self.close_review(window, cx);
+            return;
+        }
+        let editor = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let editor = editor.clone();
+            alert
+                .confirm()
+                .title("Discard this review?")
+                .description("Nothing is saved: your answer and marks are lost.")
+                .ok_text("Discard")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    editor
+                        .update(cx, |this, cx| this.close_review(window, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    /// "Save review": stores the review and returns to the graph. Does
+    /// nothing until every key point is marked and a rating is set.
+    fn save_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = self.open.as_ref().and_then(|o| o.review.as_ref()) else {
+            return;
+        };
+        let (Some(marks), Some(rating)) = (review.all_marks(), review.rating()) else {
+            return;
+        };
+        let answer = review.answer.read(cx).value().to_string();
+        let record = match Review::new(
+            &review.node,
+            review.started,
+            answer,
+            review.gave_up,
+            &marks,
+            rating,
+        ) {
+            Ok(record) => record,
+            Err(e) => {
+                report(window, cx, format!("Couldn't save the review: {e}."));
+                return;
+            }
+        };
+        if let Err(e) = self.store.add_review(&record) {
+            report(window, cx, format!("Couldn't save the review: {e}"));
+            return;
+        }
+        self.close_review(window, cx);
+        report(
+            window,
+            cx,
+            Notification::success(format!("Review saved as {}.", rating_name(rating))),
+        );
+    }
+
+    /// The review screen, in place of the graph.
+    pub(super) fn review_pane(
+        &self,
+        review: &Reviewing,
+        map_name: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
+        let title = SharedString::from(review.node.title.clone());
+
+        let body =
+            match review.stage {
+                Stage::Explain => v_flex()
+                    .gap_3()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                        SharedString::from(format!("Explain “{}” from memory", review.node.title)),
+                    ))
+                    .child(heading(
+                        "The reference, your sources and your past attempts are hidden.",
+                    ))
+                    .child(Textarea::new(&review.answer))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("reveal")
+                                    .primary()
+                                    .label("Show the reference")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reveal(cx))),
+                            )
+                            .child(
+                                Button::new("give-up")
+                                    .ghost()
+                                    .label("I don't know where to start")
+                                    .on_click(cx.listener(|this, _, _, cx| this.give_up(cx))),
+                            ),
+                    ),
+                Stage::Reveal => self.reveal_body(review, muted, cx),
+            };
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("Review · {map_name}")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("cancel-review")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cancel_review(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("review-body")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(COLUMN_WIDTH))
+                            .mx_auto()
+                            .p_4()
+                            .child(body),
+                    ),
+            )
+    }
+
+    /// The part after the reveal: your answer, the reference, the checklist
+    /// with its marks, and the rating.
+    fn reveal_body(&self, review: &Reviewing, muted: Hsla, cx: &mut Context<Self>) -> Div {
+        let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
+        let answer = review.answer.read(cx).value();
+
+        let points = review.node.key_points.iter().enumerate().map(|(i, point)| {
+            let marked = review.marks[i];
+            let buttons = h_flex().gap_1().children(MARKS.iter().enumerate().map(
+                |(j, &(mark, label, tip))| {
+                    let button = Button::new(("mark", i * MARKS.len() + j))
+                        .small()
+                        .label(label)
+                        .tooltip(tip)
+                        .disabled(review.gave_up)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_mark(i, mark, cx)));
+                    if marked == Some(mark) {
+                        button.primary()
+                    } else {
+                        button.outline()
+                    }
+                },
+            ));
+            h_flex()
+                .gap_2()
+                .items_start()
+                .justify_between()
+                .child(div().flex_1().child(SharedString::from(point.text.clone())))
+                .child(buttons)
+        });
+
+        let suggestion = match (review.gave_up, review.suggested()) {
+            (true, _) => "You gave up, so this is saved as Again.".to_string(),
+            (false, Some(rating)) => format!("Suggested from your marks: {}.", rating_name(rating)),
+            (false, None) => "Mark every key point to get a suggested rating.".to_string(),
+        };
+        let chosen = review.rating();
+        let ratings = h_flex().gap_1().children(RATINGS.iter().map(|&rating| {
+            let button = Button::new(("rating", rating.number() as usize))
+                .label(rating_name(rating))
+                .disabled(review.gave_up)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_rating(rating, cx)));
+            if chosen == Some(rating) {
+                button.primary()
+            } else {
+                button.outline()
+            }
+        }));
+
+        v_flex()
+            .gap_3()
+            .child(heading("Your answer"))
+            .child(if answer.trim().is_empty() {
+                div().text_color(muted).child("(nothing written)")
+            } else {
+                div().child(Textarea::new(&review.answer).readonly(true))
+            })
+            .child(heading("Reference"))
+            .child(div().child(SharedString::from(
+                if review.node.reference.trim().is_empty() {
+                    "(no reference text, only the key points below)".to_string()
+                } else {
+                    review.node.reference.clone()
+                },
+            )))
+            .child(heading(if review.gave_up {
+                "Key points"
+            } else {
+                "Key points: mark each one"
+            }))
+            .child(v_flex().gap_2().children(points))
+            .child(heading("Rating"))
+            .child(div().text_sm().text_color(muted).child(suggestion))
+            .child(ratings)
+            .child(
+                h_flex().child(
+                    Button::new("save-review")
+                        .primary()
+                        .label("Save review")
+                        .disabled(chosen.is_none() || review.all_marks().is_none())
+                        .on_click(cx.listener(|this, _, window, cx| this.save_review(window, cx))),
+                ),
+            )
+    }
+}

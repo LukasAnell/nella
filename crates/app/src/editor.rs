@@ -27,11 +27,13 @@ use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, S
 mod detail;
 mod files;
 mod generate;
+mod review;
 mod settings;
 
 use detail::Detail;
 use files::ExportFormat;
 use generate::Generating;
+use review::Reviewing;
 
 /// Title of a concept that has just been added.
 const NEW_CONCEPT: &str = "New concept";
@@ -160,6 +162,9 @@ struct OpenMap {
     /// The AI request in flight, if any (one at a time). Dropped with the
     /// map, so an answer for a map that was closed is ignored.
     generating: Option<Generating>,
+    /// The review screen, if one is open; it replaces the graph. Dropped
+    /// with the map.
+    review: Option<Reviewing>,
 }
 
 impl OpenMap {
@@ -176,6 +181,7 @@ impl OpenMap {
             menu_at: (0., 0.),
             layout_task: None,
             generating: None,
+            review: None,
         }
     }
 
@@ -1414,7 +1420,12 @@ impl Render for Editor {
             );
 
         let main = match &self.open {
-            Some(open) => self.graph_pane(open, cx).into_any_element(),
+            Some(open) => match &open.review {
+                Some(review) => self
+                    .review_pane(review, &open.graph.map().name, cx)
+                    .into_any_element(),
+                None => self.graph_pane(open, cx).into_any_element(),
+            },
             None => v_flex()
                 .size_full()
                 .gap_2()

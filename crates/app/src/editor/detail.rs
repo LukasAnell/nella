@@ -279,9 +279,32 @@ impl Editor {
                 .p_3()
                 .gap_2()
                 .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(SharedString::from(node.title.clone())),
+                    h_flex()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(SharedString::from(node.title.clone())),
+                        )
+                        .child(
+                            Button::new("review")
+                                .small()
+                                .label("Review")
+                                .tooltip(if detail.points.is_empty() {
+                                    "Add key points first: a review is graded against them"
+                                } else {
+                                    "Explain this concept from memory and grade yourself"
+                                })
+                                .disabled(detail.points.is_empty())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.start_review(window, cx)
+                                    }),
+                                ),
+                        ),
                 )
                 .child(
                     h_flex()
