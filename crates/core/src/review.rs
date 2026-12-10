@@ -83,6 +83,10 @@ pub struct ReviewMark {
     /// For a ⚠ mark: one line on what was said that was wrong. `None` if
     /// none was written, and always `None` for the other marks.
     pub note: Option<String>,
+    /// For a ⚠ mark: the other concept it was mixed up with, if you named
+    /// one. Always `None` for the other marks. Like the review's `node_id`,
+    /// it has no foreign key: the concept may be deleted later.
+    pub mixed_up_with: Option<Uuid>,
 }
 
 /// A finished review. Saved once and never changed.
@@ -170,6 +174,7 @@ impl Review {
                     text: point.text.clone(),
                     mark,
                     note: None,
+                    mixed_up_with: None,
                 })
                 .collect(),
             created: now,
@@ -193,6 +198,23 @@ impl Review {
                 .map(str::trim)
                 .filter(|n| mark.mark == Mark::Wrong && !n.is_empty())
                 .map(str::to_owned);
+        }
+        Ok(self)
+    }
+
+    /// The review with the concept each ⚠ mark was mixed up with: one entry
+    /// per mark, in the same order. It is kept only on a ⚠ mark, and never
+    /// when it names the reviewed concept itself.
+    pub fn with_mixed_up_with(mut self, others: &[Option<Uuid>]) -> Result<Self, ReviewError> {
+        if others.len() != self.marks.len() {
+            return Err(ReviewError::MarkCount {
+                expected: self.marks.len(),
+                got: others.len(),
+            });
+        }
+        let own = self.node_id;
+        for (mark, other) in self.marks.iter_mut().zip(others) {
+            mark.mixed_up_with = other.filter(|&o| mark.mark == Mark::Wrong && o != own);
         }
         Ok(self)
     }
@@ -280,6 +302,35 @@ mod tests {
             .unwrap();
         assert_eq!(review.marks[0].note, None);
         assert_eq!(review.marks[1].note.as_deref(), Some("mixed up rows"));
+    }
+
+    #[test]
+    fn the_other_concept_is_kept_only_on_wrong_marks_and_never_the_concept_itself() {
+        let node = concept();
+        let other = Uuid::now_v7();
+        let review = Review::new(&node, 0, "", false, &[Covered, Wrong, Wrong], Rating::Again)
+            .unwrap()
+            .with_mixed_up_with(&[Some(other), Some(other), Some(node.id)])
+            .unwrap();
+        assert_eq!(review.marks[0].mixed_up_with, None);
+        assert_eq!(review.marks[1].mixed_up_with, Some(other));
+        assert_eq!(review.marks[2].mixed_up_with, None);
+        // A review is unchanged by default.
+        let plain = Review::new(&node, 0, "", false, &[Wrong], Rating::Again);
+        assert_eq!(plain.unwrap().marks[0].mixed_up_with, None);
+    }
+
+    #[test]
+    fn mixed_up_with_needs_one_entry_per_mark() {
+        let node = concept();
+        let review = Review::new(&node, 0, "", false, &[Wrong, Wrong], Rating::Again).unwrap();
+        assert_eq!(
+            review.with_mixed_up_with(&[None]),
+            Err(ReviewError::MarkCount {
+                expected: 2,
+                got: 1
+            })
+        );
     }
 
     #[test]

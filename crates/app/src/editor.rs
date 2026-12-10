@@ -33,6 +33,7 @@ mod files;
 mod follow_up;
 mod generate;
 mod history;
+mod related;
 mod review;
 mod settings;
 

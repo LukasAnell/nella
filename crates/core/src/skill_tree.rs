@@ -215,6 +215,7 @@ mod tests {
                 text: String::new(),
                 mark,
                 note: None,
+                mixed_up_with: None,
             })
             .collect();
         r

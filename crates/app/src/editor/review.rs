@@ -10,6 +10,7 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
@@ -41,6 +42,9 @@ pub(super) struct Reviewing {
     /// One field per key point of `node` for what was wrong; shown, and
     /// saved, only while that key point is marked ⚠.
     notes: Vec<Entity<InputState>>,
+    /// Per key point: the other concept a ⚠ mark was mixed up with, if you
+    /// picked one. Kept, like the note, only while that key point is ⚠.
+    confused: Vec<Option<Uuid>>,
     /// The rating you picked; `None` means take the suggestion.
     rating: Option<Rating>,
     /// "I don't know where to start" was pressed.
@@ -232,6 +236,7 @@ impl Editor {
         open.review = Some(Reviewing {
             marks: vec![None; node.key_points.len()],
             notes,
+            confused: vec![None; node.key_points.len()],
             node,
             started: now_millis(),
             stage: Stage::Explain,
@@ -305,6 +310,17 @@ impl Editor {
         }
     }
 
+    /// Picks (or, with `None`, clears) the concept the ⚠ mark on key point
+    /// `point` was mixed up with.
+    fn set_confused(&mut self, point: usize, other: Option<Uuid>, cx: &mut Context<Self>) {
+        if let Some(review) = self.open.as_mut().and_then(|o| o.review.as_mut())
+            && let Some(slot) = review.confused.get_mut(point)
+        {
+            *slot = other;
+            cx.notify();
+        }
+    }
+
     fn set_rating(&mut self, rating: Rating, cx: &mut Context<Self>) {
         if let Some(review) = self.open.as_mut().and_then(|o| o.review.as_mut())
             && !review.gave_up
@@ -368,6 +384,7 @@ impl Editor {
             .iter()
             .map(|note| Some(note.read(cx).value().to_string()))
             .collect();
+        let confused = review.confused.clone();
         let record = match Review::new(
             &review.node,
             review.started,
@@ -377,6 +394,7 @@ impl Editor {
             rating,
         )
         .and_then(|record| record.with_notes(&notes))
+        .and_then(|record| record.with_mixed_up_with(&confused))
         {
             Ok(record) => record,
             Err(e) => {
@@ -392,12 +410,18 @@ impl Editor {
         if let Some(open) = &mut self.open {
             open.cards = None;
         }
+        let mixed_up_with: Vec<Uuid> = record
+            .marks
+            .iter()
+            .filter_map(|m| m.mixed_up_with)
+            .collect();
         self.close_review(window, cx);
         report(
             window,
             cx,
             Notification::success(format!("Review saved as {}.", rating_name(rating))),
         );
+        self.offer_related(record.node_id, mixed_up_with, window, cx);
     }
 
     /// The review screen, in place of the graph.
@@ -513,6 +537,22 @@ impl Editor {
         let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
         let answer = review.answer.read(cx).value();
 
+        // The other concepts of the map, by title, for "Mixed up with…".
+        let mut others: Vec<(Uuid, SharedString)> = self
+            .open
+            .as_ref()
+            .map(|open| {
+                open.graph
+                    .nodes()
+                    .iter()
+                    .filter(|n| n.id != review.node.id)
+                    .map(|n| (n.id, SharedString::from(n.title.replace(['\r', '\n'], " "))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        others.sort_by_key(|(_, title)| title.to_lowercase());
+        let editor = cx.entity().downgrade();
+
         let points = review.node.key_points.iter().enumerate().map(|(i, point)| {
             let marked = review.marks[i];
             let buttons = h_flex().gap_1().children(MARKS.iter().enumerate().map(
@@ -533,6 +573,49 @@ impl Editor {
             // A ⚠ mark asks what was wrong, in a line of its own; the
             // follow-up card quotes it.
             let note = (marked == Some(Mark::Wrong)).then(|| Input::new(&review.notes[i]).small());
+            // ...and, optionally, which concept it was confused with: a
+            // related link can be suggested from that after saving.
+            let picker = (marked == Some(Mark::Wrong)).then(|| {
+                let chosen = review.confused[i];
+                let label = match others.iter().find(|(id, _)| Some(*id) == chosen) {
+                    Some((_, title)) => format!("Mixed up with: {title}"),
+                    None => "Mixed up with another concept? (optional)".to_string(),
+                };
+                let menu_others = others.clone();
+                let menu_editor = editor.clone();
+                Button::new(("mixed-up", i))
+                    .small()
+                    .outline()
+                    .label(label)
+                    .dropdown_menu(move |menu, _, _| {
+                        let none = {
+                            let editor = menu_editor.clone();
+                            PopupMenuItem::new("Not another concept")
+                                .checked(chosen.is_none())
+                                .on_click(move |_, _, cx| {
+                                    editor
+                                        .update(cx, |this, cx| this.set_confused(i, None, cx))
+                                        .ok();
+                                })
+                        };
+                        let mut menu = menu.scrollable(true).max_h(px(320.)).item(none);
+                        for (id, title) in &menu_others {
+                            let (id, editor) = (*id, menu_editor.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(title.clone())
+                                    .checked(chosen == Some(id))
+                                    .on_click(move |_, _, cx| {
+                                        editor
+                                            .update(cx, |this, cx| {
+                                                this.set_confused(i, Some(id), cx)
+                                            })
+                                            .ok();
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+            });
             v_flex()
                 .gap_1()
                 .child(
@@ -544,6 +627,7 @@ impl Editor {
                         .child(buttons),
                 )
                 .children(note)
+                .children(picker)
         });
 
         let suggestion = match (review.gave_up, review.suggested()) {

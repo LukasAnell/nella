@@ -21,8 +21,9 @@ const FORMAT: &str = "nella-map";
 /// top-level `reviews` list; older files are read with no reviews. Version 5
 /// added each ⚠ mark's `note` and the top-level `card_answers` list; older
 /// files are read with neither. Version 6 added links of kind `related`
-/// (older files have only `requires`).
-const VERSION: u32 = 6;
+/// (older files have only `requires`). Version 7 added each ⚠ mark's
+/// `mixed_up_with`; older files are read with none.
+const VERSION: u32 = 7;
 
 /// Why a file couldn't be imported.
 #[derive(Debug)]
@@ -211,6 +212,10 @@ struct MarkRecord {
     /// What was written about a ⚠ mark. Missing in files before version 5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// The other concept a ⚠ mark was mixed up with. Missing in files before
+    /// version 7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mixed_up_with: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -371,6 +376,7 @@ pub fn export_with_history(graph: &MapGraph, reviews: &[Review], answers: &[Card
                         text: m.text.clone(),
                         mark: m.mark.into(),
                         note: m.note.clone(),
+                        mixed_up_with: m.mixed_up_with,
                     })
                     .collect(),
                 created: r.created,
@@ -505,6 +511,7 @@ pub fn import_with_history(
                     text: m.text,
                     mark: m.mark.into(),
                     note: m.note,
+                    mixed_up_with: m.mixed_up_with,
                 })
                 .collect(),
             created: r.created,
@@ -595,7 +602,7 @@ mod tests {
     fn file_names_its_format_and_version() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["format"], "nella-map");
-        assert_eq!(value["version"], 6);
+        assert_eq!(value["version"], 7);
         assert_eq!(value["concepts"][0]["reference_locked"], false);
         assert_eq!(value["concepts"][1]["reference_locked"], true);
         assert_eq!(value["links"][0]["kind"], "requires");
@@ -663,8 +670,8 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
-        let text = r#"{"format": "nella-map", "version": 7, "something": "new"}"#;
-        assert!(matches!(import(text), Err(ImportError::NewerVersion(7))));
+        let text = r#"{"format": "nella-map", "version": 8, "something": "new"}"#;
+        assert!(matches!(import(text), Err(ImportError::NewerVersion(8))));
     }
 
     #[test]
@@ -802,6 +809,8 @@ mod tests {
         )
         .unwrap()
         .with_notes(&[None, Some("thought it was columns × rows".into())])
+        .unwrap()
+        .with_mixed_up_with(&[None, Some(g.nodes()[0].id)])
         .unwrap();
         first.finished = 1_000;
         let mut second =
@@ -840,6 +849,35 @@ mod tests {
         // Only a mark with a note has the field.
         assert_eq!(first["marks"][1]["note"], "thought it was columns × rows");
         assert!(first["marks"][0].get("note").is_none());
+        assert_eq!(first["marks"][1]["mixed_up_with"], json!(g.nodes()[0].id));
+        assert!(first["marks"][0].get("mixed_up_with").is_none());
+    }
+
+    /// A file written before related links on marks: version 6, no
+    /// `mixed_up_with` on any mark.
+    #[test]
+    fn version_6_file_is_read_without_mixed_up_with() {
+        let g = sample();
+        let mut value: Value =
+            serde_json::from_str(&export_with_reviews(&g, &sample_reviews(&g))).unwrap();
+        value["version"] = json!(6);
+        for review in value["reviews"].as_array_mut().unwrap() {
+            for mark in review["marks"].as_array_mut().unwrap() {
+                mark.as_object_mut().unwrap().remove("mixed_up_with");
+            }
+        }
+        let (_, reviews) = import_with_reviews(&value.to_string()).unwrap();
+        assert!(
+            reviews
+                .iter()
+                .flat_map(|r| &r.marks)
+                .all(|m| m.mixed_up_with.is_none())
+        );
+        // The notes are still there.
+        assert_eq!(
+            reviews[0].marks[1].note.as_deref(),
+            Some("thought it was columns × rows")
+        );
     }
 
     /// A file written before notes: version 4, no `note` on any mark.

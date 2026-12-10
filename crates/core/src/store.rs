@@ -115,6 +115,10 @@ CREATE TABLE card_answers (
 CREATE INDEX card_answers_map ON card_answers(map_id);
 CREATE INDEX card_answers_review ON card_answers(review_id);
 "#,
+    // 7: the other concept a ⚠ mark was mixed up with. No foreign key, like
+    // `node_id` and `key_point_id`: the concept may be deleted (and the delete
+    // undone) without touching the history.
+    "ALTER TABLE review_marks ADD COLUMN mixed_up_with BLOB;",
 ];
 
 #[derive(Debug)]
@@ -240,6 +244,12 @@ impl FromSql for Rating {
 
 fn uuid(row: &Row<'_>, idx: usize) -> rusqlite::Result<Uuid> {
     Ok(Uuid::from_bytes(row.get(idx)?))
+}
+
+/// Like [`uuid`], for a column that may be NULL.
+fn optional_uuid(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Uuid>> {
+    let bytes: Option<[u8; 16]> = row.get(idx)?;
+    Ok(bytes.map(Uuid::from_bytes))
 }
 
 /// An open nella database.
@@ -603,8 +613,9 @@ impl Store {
         )?;
         for (position, mark) in review.marks.iter().enumerate() {
             tx.execute(
-                "INSERT INTO review_marks (review_id, position, key_point_id, text, mark, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO review_marks
+                     (review_id, position, key_point_id, text, mark, note, mixed_up_with)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     review.id.as_bytes(),
                     position as i64,
@@ -612,6 +623,9 @@ impl Store {
                     mark.text,
                     mark.mark,
                     mark.note,
+                    mark.mixed_up_with
+                        .as_ref()
+                        .map(|id| id.as_bytes().as_slice()),
                 ],
             )?;
         }
@@ -707,7 +721,7 @@ impl Store {
 
         // `position` keeps each review's marks in checklist order.
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT m.review_id, m.key_point_id, m.text, m.mark, m.note
+            "SELECT m.review_id, m.key_point_id, m.text, m.mark, m.note, m.mixed_up_with
              FROM review_marks m JOIN reviews r ON r.id = m.review_id
              WHERE r.{column} = ?1 ORDER BY m.position"
         ))?;
@@ -720,6 +734,7 @@ impl Store {
                     text: row.get(2)?,
                     mark: row.get(3)?,
                     note: row.get(4)?,
+                    mixed_up_with: optional_uuid(row, 5)?,
                 },
             ))
         })?;
@@ -1242,6 +1257,60 @@ mod tests {
             Some("mixed up rows and columns")
         );
         assert_eq!(back, vec![review]);
+    }
+
+    #[test]
+    fn the_concept_a_wrong_mark_was_mixed_up_with_loads_back() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let other = g.nodes()[0].id;
+        let review = review_of(&g, &[Mark::Covered, Mark::Wrong], Rating::Again)
+            .with_mixed_up_with(&[Some(other), Some(other)])
+            .unwrap();
+        store.add_review(&review).unwrap();
+
+        let back = store.reviews_for_node(review.node_id).unwrap();
+        assert_eq!(back[0].marks[0].mixed_up_with, None);
+        assert_eq!(back[0].marks[1].mixed_up_with, Some(other));
+        assert_eq!(back, vec![review]);
+    }
+
+    /// A database at schema step 6 has marks without the column: opening it
+    /// adds the column and the old marks read back as mixed up with nothing.
+    #[test]
+    fn old_marks_gain_no_mixed_up_with() {
+        let db = TempDb::new();
+        let (map_id, node_id, review_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        {
+            let conn = Connection::open(&db.0).unwrap();
+            for step in &MIGRATIONS[..6] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 6).unwrap();
+            conn.execute(
+                "INSERT INTO maps (id, name, created, updated) VALUES (?1, 'Old', 1, 1)",
+                params![map_id.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reviews
+                     (id, map_id, node_id, started, finished, answer, gave_up, rating, created, updated)
+                 VALUES (?1, ?2, ?3, 1, 2, 'old answer', 0, 1, 2, 2)",
+                params![review_id.as_bytes(), map_id.as_bytes(), node_id.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO review_marks (review_id, position, key_point_id, text, mark, note)
+                 VALUES (?1, 0, ?2, 'a point', 'wrong', 'a note')",
+                params![review_id.as_bytes(), Uuid::now_v7().as_bytes()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db.0).unwrap();
+        let reviews = store.reviews_for_node(node_id).unwrap();
+        assert_eq!(reviews[0].marks[0].note.as_deref(), Some("a note"));
+        assert_eq!(reviews[0].marks[0].mixed_up_with, None);
     }
 
     /// A database at schema step 4 has marks without notes: opening it adds
