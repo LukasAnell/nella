@@ -1,14 +1,9 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! nella's AI side: the [`Provider`] trait that writes concept references,
+//! and a [`FakeProvider`] for tests. No GPUI, and no dependency on
+//! `nella-core`.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod fake;
+mod provider;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use fake::FakeProvider;
+pub use provider::{AiError, Provider, Request, Response};
