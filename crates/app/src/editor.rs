@@ -30,6 +30,7 @@ use crate::math::MathCache;
 mod detail;
 mod due;
 mod files;
+mod follow_up;
 mod generate;
 mod history;
 mod review;
@@ -37,6 +38,7 @@ mod settings;
 
 use detail::Detail;
 use files::ExportFormat;
+use follow_up::CardReview;
 use generate::Generating;
 use review::Reviewing;
 
@@ -170,6 +172,13 @@ struct OpenMap {
     /// The review screen, if one is open; it replaces the graph. Dropped
     /// with the map.
     review: Option<Reviewing>,
+    /// A follow-up card being answered; like `review` it replaces the
+    /// graph. Dropped with the map.
+    card_review: Option<CardReview>,
+    /// The misconception cards of the map (cleared ones too), filled
+    /// together with `cards` (`nella_core::card`). Not kept in step with
+    /// concepts deleted or restored after the map was opened.
+    follow_ups: Vec<nella_core::card::Card>,
     /// The schedule of each reviewed concept, worked out from the saved
     /// reviews. `None` until `Editor::sync_cards` fills it; saving a review
     /// empties it again.
@@ -212,6 +221,8 @@ impl OpenMap {
             layout_task: None,
             generating: None,
             review: None,
+            card_review: None,
+            follow_ups: Vec::new(),
             cards: None,
             passed: HashSet::new(),
             pulled: HashMap::new(),
@@ -1465,11 +1476,14 @@ impl Render for Editor {
             );
 
         let main = match &self.open {
-            Some(open) => match &open.review {
-                Some(review) => self
+            Some(open) => match (&open.review, &open.card_review) {
+                (Some(review), _) => self
                     .review_pane(review, &open.graph.map().name, cx)
                     .into_any_element(),
-                None => self.graph_pane(open, cx).into_any_element(),
+                (None, Some(card)) => self
+                    .card_pane(card, &open.graph.map().name, cx)
+                    .into_any_element(),
+                (None, None) => self.graph_pane(open, cx).into_any_element(),
             },
             None => v_flex()
                 .size_full()

@@ -12,6 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use nella_core::Uuid;
+use nella_core::card::{self, Card as FollowUp};
 use nella_core::model::{Millis, now_millis};
 use nella_core::schedule::{ConceptSchedule, Status, concepts};
 use nella_core::skill_tree::{State, passed_concepts, pulled_in};
@@ -74,6 +75,15 @@ pub(super) fn span(millis: Millis) -> String {
     }
 }
 
+/// What the Due list shows for a follow-up card: your note, or that there
+/// was none.
+fn follow_up_note(card: &FollowUp) -> String {
+    match &card.note {
+        Some(note) => format!("you wrote “{note}”"),
+        None => "marked ⚠, no note".to_string(),
+    }
+}
+
 impl Editor {
     /// Fills `OpenMap::cards` if it is empty: the schedule of every reviewed
     /// concept, worked out from the saved reviews. Called on every render,
@@ -100,25 +110,31 @@ impl Editor {
                 let passed = passed_concepts(&reviews);
                 let pulled =
                     pulled_in(&open.graph, &reviews, &self.scheduler).map_err(|e| e.to_string())?;
+                let answers = self
+                    .store
+                    .card_answers_for_map(open.graph.map().id)
+                    .map_err(|e| e.to_string())?;
+                let follow_ups = card::cards(&open.graph, &reviews, &answers);
                 self.scheduler
                     .cards(&reviews)
-                    .map(|cards| (cards, passed, pulled))
+                    .map(|cards| (cards, passed, pulled, follow_ups))
                     .map_err(|e| e.to_string())
             });
         // On a failure the cache is still filled (empty), so the error is
         // shown once, not on every frame.
-        let (cards, passed, pulled) = worked_out.unwrap_or_else(|e| {
+        let (cards, passed, pulled, follow_ups) = worked_out.unwrap_or_else(|e| {
             report(
                 window,
                 cx,
                 format!("Couldn't work out the review schedule: {e}"),
             );
-            (HashMap::new(), HashSet::new(), HashMap::new())
+            (HashMap::new(), HashSet::new(), HashMap::new(), Vec::new())
         });
         if let Some(open) = &mut self.open {
             open.cards = Some(cards);
             open.passed = passed;
             open.pulled = pulled;
+            open.follow_ups = follow_ups;
             open.links = links;
         }
     }
@@ -136,11 +152,12 @@ impl Editor {
                     || (c.status(now) == Status::Waiting && open.pulled.contains_key(&c.node_id))
             })
             .count();
+        let follow_ups = open.follow_ups.iter().filter(|c| c.is_due(now)).count();
         Button::new("due")
             .ghost()
-            .label(format!("Due ({due})"))
-            .tooltip("Concepts due for review, and ones not reviewed yet")
-            .disabled(schedule.is_empty())
+            .label(format!("Due ({})", due + follow_ups))
+            .tooltip("Concepts and follow-up cards due, and concepts not reviewed yet")
+            .disabled(schedule.is_empty() && open.follow_ups.is_empty())
             .on_click(cx.listener(|this, _, window, cx| this.due_dialog(window, cx)))
     }
 
@@ -219,6 +236,29 @@ impl Editor {
         }
         due.sort_by_key(|&(_, _, overdue)| std::cmp::Reverse(overdue));
 
+        // Follow-up cards that are due, most overdue first: (review, key
+        // point, concept title, what to show, how overdue).
+        let mut follow: Vec<(Uuid, Uuid, String, String, Millis)> = open
+            .follow_ups
+            .iter()
+            .filter(|c| c.is_due(now))
+            .map(|c| {
+                let title = open
+                    .graph
+                    .node(c.node_id)
+                    .map(|n| n.title.clone())
+                    .unwrap_or_default();
+                (
+                    c.review_id,
+                    c.key_point_id,
+                    title,
+                    follow_up_note(c),
+                    now - c.due,
+                )
+            })
+            .collect();
+        follow.sort_by_key(|&(.., overdue)| std::cmp::Reverse(overdue));
+
         let editor = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let muted = cx.theme().muted_foreground;
@@ -266,6 +306,56 @@ impl Editor {
                     format!("due {} ago", span(*overdue))
                 };
                 list = list.child(row(i, *id, title, note));
+            }
+            if !follow.is_empty() {
+                list = list.child(heading("Follow-up cards for ⚠ marks"));
+            }
+            for (i, (review_id, key_point, title, note, overdue)) in follow.iter().enumerate() {
+                let (review_id, key_point) = (*review_id, *key_point);
+                let editor = editor.clone();
+                let when = if *overdue < 60_000 {
+                    "due now".to_string()
+                } else {
+                    format!("due {} ago", span(*overdue))
+                };
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .child(SharedString::from(title.clone()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child(SharedString::from(format!("{note} · {when}"))),
+                                ),
+                        )
+                        .child(
+                            Button::new(("answer-card", i))
+                                .small()
+                                .primary()
+                                .label("Answer")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    // After the dialog has gone, so the answer
+                                    // field keeps the focus it asks for.
+                                    let editor = editor.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        editor
+                                            .update(cx, |this, cx| {
+                                                this.begin_card_review(
+                                                    review_id, key_point, window, cx,
+                                                )
+                                            })
+                                            .ok();
+                                    });
+                                }),
+                        ),
+                );
             }
             if !pulled.is_empty() {
                 list = list.child(heading("Pulled in by a failed review"));

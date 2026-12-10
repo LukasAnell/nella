@@ -244,6 +244,27 @@ impl Editor {
         cx.notify();
     }
 
+    /// The field an answer is typed into. Pasting is blocked unless Settings
+    /// allow it: an answer is meant to come from memory. The hook swallows
+    /// the paste (keyboard and menu). Also used by the follow-up cards.
+    pub(super) fn answer_input(&self, state: &Entity<TextareaState>) -> Textarea {
+        let answer_box = Textarea::new(state);
+        if self.settings.allow_paste() {
+            answer_box
+        } else {
+            answer_box.on_paste(|_, window, cx| {
+                window.push_notification(
+                    Notification::info(
+                        "Pasting is turned off for review answers. You can allow it under \
+                         Settings…",
+                    ),
+                    cx,
+                );
+                true
+            })
+        }
+    }
+
     /// Whether the review screen still needs the countdown redrawn: it is
     /// still being explained and the time isn't up.
     fn timer_running(&self, deadline: Instant) -> bool {
@@ -409,23 +430,7 @@ impl Editor {
                 ))
             }
         });
-        // Pasting is blocked unless Settings allow it: an answer is meant to
-        // come from memory. The hook swallows the paste (keyboard and menu).
-        let answer_box = Textarea::new(&review.answer);
-        let answer_box = if self.settings.allow_paste() {
-            answer_box
-        } else {
-            answer_box.on_paste(|_, window, cx| {
-                window.push_notification(
-                    Notification::info(
-                        "Pasting is turned off for review answers. You can allow it under \
-                         Settings…",
-                    ),
-                    cx,
-                );
-                true
-            })
-        };
+        let answer_box = self.answer_input(&review.answer);
 
         let body =
             match review.stage {
