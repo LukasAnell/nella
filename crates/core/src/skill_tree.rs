@@ -328,6 +328,19 @@ mod tests {
     }
 
     #[test]
+    fn a_related_link_never_locks_or_pulls_in() {
+        let (mut g, vectors, _, eigen) = chain();
+        // Vectors and Eigenvalues are easy to mix up; neither is unlocked by
+        // the other, in either direction.
+        g.add_related(eigen, vectors).unwrap();
+        let all = standings(&g, &[review(eigen, 0, Rating::Good)]);
+        assert_eq!(state_of(&all, vectors), State::Open);
+        assert!(all[&vectors].blocked_by.is_empty());
+        // Eigenvalues stays locked by Matrices only.
+        assert_eq!(all[&eigen].blocked_by.len(), 1);
+    }
+
+    #[test]
     fn every_unpassed_prerequisite_is_listed() {
         let mut g = MapGraph::new("Calculus");
         let limits = g.add_node("Limits", 0., 0.);

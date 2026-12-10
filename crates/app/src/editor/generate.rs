@@ -177,8 +177,7 @@ impl Editor {
 fn request_for(graph: &MapGraph, node: Uuid) -> Option<Request> {
     let concept = graph.node(node)?.title.clone();
     let prerequisites = graph
-        .edges()
-        .iter()
+        .requires_edges()
         .filter(|e| e.to_node == node)
         .filter_map(|e| graph.node(e.from_node))
         .map(|n| n.title.clone())

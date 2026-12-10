@@ -272,8 +272,7 @@ impl Shape {
         Self {
             nodes: graph.nodes().iter().map(|n| n.id).collect(),
             links: graph
-                .edges()
-                .iter()
+                .requires_edges()
                 .map(|e| (e.from_node, e.to_node))
                 .collect(),
         }

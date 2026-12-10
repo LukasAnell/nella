@@ -176,7 +176,7 @@ pub fn export(graph: &MapGraph) -> Result<String, ExportError> {
         .map(|n| (n.id, n.title.trim()))
         .collect();
     let mut requires: HashMap<Uuid, Vec<&str>> = HashMap::new();
-    for e in graph.edges() {
+    for e in graph.requires_edges() {
         requires
             .entry(e.to_node)
             .or_default()

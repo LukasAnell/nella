@@ -168,6 +168,7 @@ impl EdgeKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Requires => "requires",
+            Self::Related => "related",
         }
     }
 }
@@ -182,6 +183,7 @@ impl FromSql for EdgeKind {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         match value.as_str()? {
             "requires" => Ok(Self::Requires),
+            "related" => Ok(Self::Related),
             other => Err(FromSqlError::Other(
                 format!("unknown edge kind {other:?}").into(),
             )),
@@ -983,13 +985,26 @@ mod tests {
     }
 
     #[test]
+    fn related_links_are_saved_and_loaded() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = sample_map();
+        let (v, d) = (g.nodes()[0].id, g.nodes()[2].id);
+        // Vectors and Determinants have no link between them yet.
+        g.add_related(d, v).unwrap();
+        store.save_map(&g).unwrap();
+        let back = store.load_map(g.map().id).unwrap();
+        assert_eq!(back, g);
+        assert_eq!(back.related_edges().count(), 1);
+    }
+
+    #[test]
     fn unknown_link_kind_is_an_error() {
         let mut store = Store::open_in_memory().unwrap();
         let g = sample_map();
         store.save_map(&g).unwrap();
         store
             .conn
-            .execute("UPDATE edges SET kind = 'related'", [])
+            .execute("UPDATE edges SET kind = 'friends'", [])
             .unwrap();
         assert!(matches!(
             store.load_map(g.map().id),

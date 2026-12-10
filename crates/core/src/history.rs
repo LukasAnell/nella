@@ -411,6 +411,22 @@ impl History {
         Ok(id)
     }
 
+    /// Like [`MapGraph::add_related`]; a refused link records nothing.
+    pub fn add_related(
+        &mut self,
+        graph: &mut MapGraph,
+        a: Uuid,
+        b: Uuid,
+    ) -> Result<Uuid, LinkError> {
+        let id = graph.add_related(a, b)?;
+        let index = graph.edges().len() - 1;
+        self.record(Edit::AddLink {
+            index,
+            edge: graph.edges()[index].clone(),
+        });
+        Ok(id)
+    }
+
     /// Returns `false` if the map has no such link.
     pub fn remove_edge(&mut self, graph: &mut MapGraph, id: Uuid) -> bool {
         let Some((index, edge)) = graph.take_edge(id) else {
@@ -867,6 +883,16 @@ mod tests {
         round_trip("add link", |h, g, ids| {
             h.add_requires(g, ids[2], ids[3]).unwrap();
         });
+        round_trip("add related link", |h, g, ids| {
+            h.add_related(g, ids[3], ids[0]).unwrap();
+        });
+        round_trip_after(
+            "remove node with a related link",
+            |g, ids| {
+                g.add_related(ids[1], ids[3]).unwrap();
+            },
+            |h, g, ids| assert!(h.remove_node(g, ids[1])),
+        );
         round_trip("remove link", |h, g, _| {
             let middle = g.edges()[1].id;
             assert!(h.remove_edge(g, middle));
@@ -889,6 +915,10 @@ mod tests {
         assert_eq!(
             h.add_requires(&mut g, ids[2], ids[0]),
             Err(LinkError::WouldCreateCycle)
+        );
+        assert_eq!(
+            h.add_related(&mut g, ids[1], ids[0]),
+            Err(LinkError::AlreadyLinked)
         );
         h.rename_map(&mut g, "Sample");
         assert!(h.rename_node(&mut g, ids[0], "a"));

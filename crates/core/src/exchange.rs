@@ -24,8 +24,7 @@ fn arrange(graph: &mut MapGraph) {
         .map(|(i, n)| (n.id, i))
         .collect();
     let links: Vec<(usize, usize)> = graph
-        .edges()
-        .iter()
+        .requires_edges()
         .map(|e| (index[&e.from_node], index[&e.to_node]))
         .collect();
     let ids: Vec<Uuid> = graph.nodes().iter().map(|n| n.id).collect();

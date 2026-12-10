@@ -20,8 +20,9 @@ const FORMAT: &str = "nella-map";
 /// older files are read with every reference unlocked. Version 4 added the
 /// top-level `reviews` list; older files are read with no reviews. Version 5
 /// added each ⚠ mark's `note` and the top-level `card_answers` list; older
-/// files are read with neither.
-const VERSION: u32 = 5;
+/// files are read with neither. Version 6 added links of kind `related`
+/// (older files have only `requires`).
+const VERSION: u32 = 6;
 
 /// Why a file couldn't be imported.
 #[derive(Debug)]
@@ -150,7 +151,8 @@ struct KeyPointRecord {
     updated: Millis,
 }
 
-/// An edge; it belongs to the file's map.
+/// An edge; it belongs to the file's map. For a `related` link the two
+/// fields name its ends and their order carries no meaning.
 #[derive(Serialize, Deserialize)]
 struct Link {
     id: Uuid,
@@ -165,6 +167,7 @@ struct Link {
 #[serde(rename_all = "lowercase")]
 enum Kind {
     Requires,
+    Related,
 }
 
 /// A saved review; it belongs to the file's map and to the concept named in
@@ -342,6 +345,7 @@ pub fn export_with_history(graph: &MapGraph, reviews: &[Review], answers: &[Card
                 id: e.id,
                 kind: match e.kind {
                     EdgeKind::Requires => Kind::Requires,
+                    EdgeKind::Related => Kind::Related,
                 },
                 prerequisite: e.from_node,
                 dependent: e.to_node,
@@ -467,6 +471,7 @@ pub fn import_with_history(
             to_node: l.dependent,
             kind: match l.kind {
                 Kind::Requires => EdgeKind::Requires,
+                Kind::Related => EdgeKind::Related,
             },
             created: l.created,
             updated: l.updated,
@@ -560,7 +565,15 @@ mod tests {
 
     /// Exports the sample, lets `edit` change the JSON, and imports it.
     fn import_edited(edit: impl FnOnce(&mut Value)) -> Result<MapGraph, ImportError> {
-        let mut value: Value = serde_json::from_str(&export(&sample())).unwrap();
+        import_edited_from(&sample(), edit)
+    }
+
+    /// Like [`import_edited`], for another map.
+    fn import_edited_from(
+        graph: &MapGraph,
+        edit: impl FnOnce(&mut Value),
+    ) -> Result<MapGraph, ImportError> {
+        let mut value: Value = serde_json::from_str(&export(graph)).unwrap();
         edit(&mut value);
         import(&value.to_string())
     }
@@ -582,10 +595,49 @@ mod tests {
     fn file_names_its_format_and_version() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["format"], "nella-map");
-        assert_eq!(value["version"], 5);
+        assert_eq!(value["version"], 6);
         assert_eq!(value["concepts"][0]["reference_locked"], false);
         assert_eq!(value["concepts"][1]["reference_locked"], true);
         assert_eq!(value["links"][0]["kind"], "requires");
+    }
+
+    #[test]
+    fn related_links_survive_the_round_trip() {
+        let mut g = sample();
+        let (a, b) = (g.nodes()[0].id, g.nodes()[1].id);
+        // Vectors and Matrices are already joined by a requires-link.
+        assert_eq!(g.add_related(a, b), Err(LinkError::AlreadyLinked));
+        let d = g.add_node("Determinants", 5., 5.);
+        let id = g.add_related(d, a).unwrap();
+        let value: Value = serde_json::from_str(&export(&g)).unwrap();
+        assert_eq!(value["links"][3]["kind"], "related");
+        let back = import(&export(&g)).unwrap();
+        assert_eq!(back, g);
+        assert_eq!(back.related_edges().next().unwrap().id, id);
+    }
+
+    #[test]
+    fn a_second_link_between_two_concepts_in_a_file_is_refused() {
+        let mut g = sample();
+        let d = g.add_node("Determinants", 5., 5.);
+        let a = g.nodes()[0].id;
+        g.add_related(d, a).unwrap();
+        let result = import_edited_from(&g, |v| {
+            // Copy the related link with its ends swapped and a new ID.
+            let mut again = v["links"][3].clone();
+            again["id"] = json!(Uuid::now_v7().to_string());
+            let (from, to) = (again["prerequisite"].clone(), again["dependent"].clone());
+            again["prerequisite"] = to;
+            again["dependent"] = from;
+            v["links"].as_array_mut().unwrap().push(again);
+        });
+        assert!(matches!(
+            result,
+            Err(ImportError::Invalid(LoadError::BadLink {
+                reason: LinkError::AlreadyLinked,
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -611,8 +663,8 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
-        let text = r#"{"format": "nella-map", "version": 6, "something": "new"}"#;
-        assert!(matches!(import(text), Err(ImportError::NewerVersion(6))));
+        let text = r#"{"format": "nella-map", "version": 7, "something": "new"}"#;
+        assert!(matches!(import(text), Err(ImportError::NewerVersion(7))));
     }
 
     #[test]

@@ -56,22 +56,32 @@ pub struct Node {
 pub enum EdgeKind {
     /// `from_node` must be learned before `to_node`.
     Requires,
+    /// The two concepts are easy to mix up. Has no direction (which end is
+    /// `from_node` carries no meaning) and never affects unlocking.
+    Related,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
     pub id: Uuid,
     pub map_id: Uuid,
-    /// The prerequisite.
+    /// The prerequisite (for a related link: the end it was drawn from).
     pub from_node: Uuid,
-    /// The dependent.
+    /// The dependent (for a related link: the end it was drawn to).
     pub to_node: Uuid,
     pub kind: EdgeKind,
     pub created: Millis,
     pub updated: Millis,
 }
 
-/// Why a requires-link was refused.
+impl Edge {
+    /// Whether this link joins `a` and `b`, in either direction.
+    pub fn joins(&self, a: Uuid, b: Uuid) -> bool {
+        (self.from_node == a && self.to_node == b) || (self.from_node == b && self.to_node == a)
+    }
+}
+
+/// Why a link was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {
     UnknownNode(Uuid),
@@ -84,7 +94,7 @@ impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownNode(id) => write!(f, "node {id} is not in this map"),
-            Self::SameNode => write!(f, "a concept can't require itself"),
+            Self::SameNode => write!(f, "a concept can't be linked to itself"),
             Self::AlreadyLinked => write!(f, "these concepts are already linked"),
             Self::WouldCreateCycle => write!(f, "this link would create a cycle"),
         }
@@ -101,7 +111,8 @@ pub enum LoadError {
     WrongMap(Uuid),
     /// Two records share this ID.
     DuplicateId(Uuid),
-    /// This link would be refused by [`MapGraph::add_requires`].
+    /// This link would be refused by [`MapGraph::add_requires`] or
+    /// [`MapGraph::add_related`].
     BadLink { id: Uuid, reason: LinkError },
 }
 
@@ -180,7 +191,7 @@ impl MapGraph {
         };
         for edge in edges {
             graph
-                .check_requires(edge.from_node, edge.to_node)
+                .check_link(edge.kind, edge.from_node, edge.to_node)
                 .map_err(|reason| LoadError::BadLink {
                     id: edge.id,
                     reason,
@@ -200,6 +211,16 @@ impl MapGraph {
 
     pub fn edges(&self) -> &[Edge] {
         &self.edges
+    }
+
+    /// The requires-links only, in link order.
+    pub fn requires_edges(&self) -> impl Iterator<Item = &Edge> {
+        self.edges.iter().filter(|e| e.kind == EdgeKind::Requires)
+    }
+
+    /// The related links only, in link order.
+    pub fn related_edges(&self) -> impl Iterator<Item = &Edge> {
+        self.edges.iter().filter(|e| e.kind == EdgeKind::Related)
     }
 
     pub fn node(&self, id: Uuid) -> Option<&Node> {
@@ -442,16 +463,13 @@ impl MapGraph {
     /// Whether [`add_requires`](Self::add_requires) would accept this link,
     /// without changing anything — lets the UI show a refusal mid-drag.
     pub fn check_requires(&self, prerequisite: Uuid, dependent: Uuid) -> Result<(), LinkError> {
-        for id in [prerequisite, dependent] {
-            if self.node(id).is_none() {
-                return Err(LinkError::UnknownNode(id));
-            }
-        }
-        if prerequisite == dependent {
-            return Err(LinkError::SameNode);
-        }
-        let exists = self.edges.iter().any(|e| {
-            e.kind == EdgeKind::Requires && e.from_node == prerequisite && e.to_node == dependent
+        self.check_pair(prerequisite, dependent)?;
+        // One link per pair of concepts: a related link blocks a requires-link
+        // in either direction. (A requires-link the other way round is
+        // reported as a cycle, below.)
+        let exists = self.edges.iter().any(|e| match e.kind {
+            EdgeKind::Requires => e.from_node == prerequisite && e.to_node == dependent,
+            EdgeKind::Related => e.joins(prerequisite, dependent),
         });
         if exists {
             return Err(LinkError::AlreadyLinked);
@@ -462,6 +480,58 @@ impl MapGraph {
             return Err(LinkError::WouldCreateCycle);
         }
         Ok(())
+    }
+
+    /// Links two concepts that are easy to mix up and returns the link's ID,
+    /// unless [`check_related`](Self::check_related) refuses it. The link has
+    /// no direction; `a` is stored as `from_node`.
+    pub fn add_related(&mut self, a: Uuid, b: Uuid) -> Result<Uuid, LinkError> {
+        self.check_related(a, b)?;
+        let now = now_millis();
+        let id = Uuid::now_v7();
+        self.edges.push(Edge {
+            id,
+            map_id: self.map.id,
+            from_node: a,
+            to_node: b,
+            kind: EdgeKind::Related,
+            created: now,
+            updated: now,
+        });
+        self.map.updated = now;
+        Ok(id)
+    }
+
+    /// Whether [`add_related`](Self::add_related) would accept this link,
+    /// without changing anything. Two concepts have at most one link between
+    /// them, of either kind and in either direction. A related link can't
+    /// close a cycle.
+    pub fn check_related(&self, a: Uuid, b: Uuid) -> Result<(), LinkError> {
+        self.check_pair(a, b)?;
+        if self.edges.iter().any(|e| e.joins(a, b)) {
+            return Err(LinkError::AlreadyLinked);
+        }
+        Ok(())
+    }
+
+    /// The checks every kind of link shares: both concepts exist and differ.
+    fn check_pair(&self, a: Uuid, b: Uuid) -> Result<(), LinkError> {
+        for id in [a, b] {
+            if self.node(id).is_none() {
+                return Err(LinkError::UnknownNode(id));
+            }
+        }
+        if a == b {
+            return Err(LinkError::SameNode);
+        }
+        Ok(())
+    }
+
+    fn check_link(&self, kind: EdgeKind, from: Uuid, to: Uuid) -> Result<(), LinkError> {
+        match kind {
+            EdgeKind::Requires => self.check_requires(from, to),
+            EdgeKind::Related => self.check_related(from, to),
+        }
     }
 
     /// Whether `to` is reachable from `from` along requires-links
@@ -504,7 +574,7 @@ impl MapGraph {
     /// it. `created` is kept, `updated` is set to now.
     pub(crate) fn restore_edge(&mut self, index: usize, mut edge: Edge) -> Result<(), LoadError> {
         self.check_new_record(edge.id, edge.map_id)?;
-        self.check_requires(edge.from_node, edge.to_node)
+        self.check_link(edge.kind, edge.from_node, edge.to_node)
             .map_err(|reason| LoadError::BadLink {
                 id: edge.id,
                 reason,
@@ -706,6 +776,59 @@ mod tests {
             Err(LinkError::AlreadyLinked)
         );
         assert_eq!(g.edges().len(), 1);
+    }
+
+    #[test]
+    fn related_link_has_no_direction_and_is_one_per_pair() {
+        let (mut g, ids) = map_with(&["Mean", "Median", "Mode"]);
+        let id = g.add_related(ids[0], ids[1]).unwrap();
+        let edge = g.edges().iter().find(|e| e.id == id).unwrap();
+        assert_eq!(edge.kind, EdgeKind::Related);
+        assert_eq!((edge.from_node, edge.to_node), (ids[0], ids[1]));
+        assert_eq!(edge.map_id, g.map().id);
+        // The same pair again, in either order, is refused.
+        assert_eq!(g.add_related(ids[0], ids[1]), Err(LinkError::AlreadyLinked));
+        assert_eq!(g.add_related(ids[1], ids[0]), Err(LinkError::AlreadyLinked));
+        assert_eq!(g.related_edges().count(), 1);
+        assert_eq!(g.requires_edges().count(), 0);
+        assert_eq!(g.check_related(ids[0], ids[2]), Ok(()));
+        assert_eq!(g.check_related(ids[2], ids[2]), Err(LinkError::SameNode));
+        let missing = Uuid::now_v7();
+        assert_eq!(
+            g.add_related(ids[0], missing),
+            Err(LinkError::UnknownNode(missing))
+        );
+    }
+
+    #[test]
+    fn a_pair_has_one_link_of_either_kind() {
+        let (mut g, ids) = map_with(&["Mean", "Median", "Mode"]);
+        g.add_requires(ids[0], ids[1]).unwrap();
+        assert_eq!(g.add_related(ids[1], ids[0]), Err(LinkError::AlreadyLinked));
+        g.add_related(ids[1], ids[2]).unwrap();
+        assert_eq!(
+            g.add_requires(ids[2], ids[1]),
+            Err(LinkError::AlreadyLinked)
+        );
+        assert_eq!(
+            g.add_requires(ids[1], ids[2]),
+            Err(LinkError::AlreadyLinked)
+        );
+    }
+
+    #[test]
+    fn related_links_do_not_count_for_cycles() {
+        let (mut g, ids) = map_with(&["a", "b", "c"]);
+        g.add_requires(ids[0], ids[1]).unwrap();
+        g.add_requires(ids[1], ids[2]).unwrap();
+        // c and a are related; a requires-link a → c is refused as a
+        // duplicate pair, but a requires-link b → a would still be a cycle.
+        g.add_related(ids[2], ids[0]).unwrap();
+        assert_eq!(
+            g.add_requires(ids[1], ids[0]),
+            Err(LinkError::WouldCreateCycle)
+        );
+        assert_eq!(g.requires_edges().count(), 2);
     }
 
     #[test]
@@ -941,6 +1064,23 @@ mod tests {
             Err(LoadError::BadLink {
                 id: back.id,
                 reason: LinkError::WouldCreateCycle,
+            })
+        );
+    }
+
+    #[test]
+    fn from_parts_refuses_a_second_link_between_a_pair() {
+        let (map, nodes, mut edges) = chain_parts();
+        let mut twin = edges[0].clone();
+        twin.id = Uuid::now_v7();
+        twin.kind = EdgeKind::Related;
+        (twin.from_node, twin.to_node) = (edges[0].to_node, edges[0].from_node);
+        edges.push(twin.clone());
+        assert_eq!(
+            MapGraph::from_parts(map, nodes, edges),
+            Err(LoadError::BadLink {
+                id: twin.id,
+                reason: LinkError::AlreadyLinked,
             })
         );
     }
