@@ -992,7 +992,7 @@ mod tests {
         // Vectors and Determinants have no link between them yet.
         g.add_related(d, v).unwrap();
         store.save_map(&g).unwrap();
-        let back = store.load_map(g.map().id).unwrap();
+        let back = store.load_map(g.map().id).unwrap().unwrap();
         assert_eq!(back, g);
         assert_eq!(back.related_edges().count(), 1);
     }
