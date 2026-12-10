@@ -303,6 +303,9 @@ impl Editor {
 
     fn open_map(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(window, cx);
+        // Clicking the sidebar focuses it; move on to the canvas, where the
+        // keyboard shortcuts work.
+        self.canvas_focus.focus(window, cx);
         if self.is_open(id) {
             return;
         }
