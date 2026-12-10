@@ -305,19 +305,29 @@ mod tests {
     }
 
     #[test]
-    fn the_other_concept_is_kept_only_on_wrong_marks_and_never_the_concept_itself() {
+    fn the_other_concept_is_kept_only_on_wrong_marks() {
         let node = concept();
         let other = Uuid::now_v7();
-        let review = Review::new(&node, 0, "", false, &[Covered, Wrong, Wrong], Rating::Again)
+        let review = Review::new(&node, 0, "", false, &[Covered, Wrong], Rating::Again)
             .unwrap()
-            .with_mixed_up_with(&[Some(other), Some(other), Some(node.id)])
+            .with_mixed_up_with(&[Some(other), Some(other)])
             .unwrap();
         assert_eq!(review.marks[0].mixed_up_with, None);
         assert_eq!(review.marks[1].mixed_up_with, Some(other));
-        assert_eq!(review.marks[2].mixed_up_with, None);
-        // A review is unchanged by default.
-        let plain = Review::new(&node, 0, "", false, &[Wrong], Rating::Again);
-        assert_eq!(plain.unwrap().marks[0].mixed_up_with, None);
+    }
+
+    #[test]
+    fn a_mark_is_never_mixed_up_with_its_own_concept() {
+        let node = concept();
+        let review = Review::new(&node, 0, "", false, &[Wrong, Wrong], Rating::Again)
+            .unwrap()
+            .with_mixed_up_with(&[Some(node.id), None])
+            .unwrap();
+        assert_eq!(review.marks[0].mixed_up_with, None);
+        assert_eq!(review.marks[1].mixed_up_with, None);
+        // Without the call, a review names no other concept.
+        let plain = Review::new(&node, 0, "", false, &[Wrong, Wrong], Rating::Again).unwrap();
+        assert!(plain.marks.iter().all(|m| m.mixed_up_with.is_none()));
     }
 
     #[test]
