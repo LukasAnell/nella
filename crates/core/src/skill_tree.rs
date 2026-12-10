@@ -10,7 +10,7 @@
 //! out when looking at someone's prerequisites.
 //!
 //! Failure propagation ([`pulled_in`]) is derived the same way: a failed
-//! review pulls a weak prerequisite back into the due list until that
+//! review pulls its weakest prerequisite back into the due list until that
 //! prerequisite has been reviewed again.
 
 use std::collections::{HashMap, HashSet};
@@ -21,9 +21,13 @@ use crate::model::{EdgeKind, MapGraph};
 use crate::review::{Mark, Rating, Review};
 use crate::schedule::{ScheduleError, Scheduler};
 
-/// A prerequisite whose estimated recall, at the time of a failed review of
-/// a dependent, was below this is pulled in.
-pub const WEAK_RECALL: f32 = 0.8;
+/// A failed review pulls in a prerequisite only if its estimated recall, at
+/// the time of the review, was below this. FSRS-7's curve drops quickly at
+/// first (about 0.95 after six hours for a new card) and then flattens, so
+/// this means "not reviewed in the last few hours", longer for a well-learned
+/// concept. A prerequisite already past its due date is in the Due list
+/// anyway; the pull-in matters for ones that are still waiting.
+pub const PULL_RECALL: f32 = 0.95;
 
 /// Where a concept stands in the skill tree. The lock is soft: a locked
 /// concept can still be reviewed, after a warning.
@@ -117,19 +121,19 @@ pub fn passed_concepts(reviews: &[Review]) -> HashSet<Uuid> {
 }
 
 /// Failure propagation. A concept whose newest review had a ✗ or ⚠ mark
-/// pulls in each *direct* prerequisite that
-///
-/// - has been reviewed, but not since that failed review, and
-/// - had an estimated recall below [`WEAK_RECALL`] when the review was
-///   saved.
+/// pulls in *one* of its direct prerequisites: the one with the lowest
+/// estimated recall when the review was saved, provided that is below
+/// [`PULL_RECALL`] and the prerequisite has been reviewed, but not since
+/// that failed review.
 ///
 /// The result maps each pulled-in prerequisite to the dependents whose
-/// failure pulled it in, in link order. A prerequisite stays pulled in until
-/// it is reviewed again; if that review fails too, the same rule pulls in its
-/// own prerequisites, one level at a time. A Hard review (only ~ marks) never
-/// propagates. Prerequisites that were never reviewed are not listed: they
-/// are already "not reviewed yet". The key-point → prerequisite tag from the
-/// design is not built, so every miss uses this fallback.
+/// failure pulled it in, in map order. A prerequisite stays pulled in until
+/// it is reviewed again; if that review fails too, the same rule pulls in one
+/// of its own prerequisites, one level at a time. A Hard review (only ~
+/// marks) never propagates. Prerequisites that were never reviewed are not
+/// candidates: they are already "not reviewed yet". The key-point →
+/// prerequisite tag from the design is not built, so every miss uses this
+/// fallback. Decision log 2026-12-10.
 pub fn pulled_in(
     graph: &MapGraph,
     reviews: &[Review],
@@ -142,32 +146,52 @@ pub fn pulled_in(
     for own in by_node.values_mut() {
         own.sort_by_key(|r| (r.finished, r.id));
     }
+    let mut prerequisites: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for edge in graph.edges() {
+        if edge.kind == EdgeKind::Requires {
+            prerequisites
+                .entry(edge.to_node)
+                .or_default()
+                .push(edge.from_node);
+        }
+    }
 
     let mut pulled: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for edge in graph.edges() {
-        if edge.kind != EdgeKind::Requires {
-            continue;
-        }
-        let (Some(failed), Some(own)) = (
-            by_node.get(&edge.to_node).and_then(|own| own.last()),
-            by_node.get(&edge.from_node),
-        ) else {
+    for node in graph.nodes() {
+        let Some(failed) = by_node.get(&node.id).and_then(|own| own.last()) else {
             continue;
         };
         let missed = failed
             .marks
             .iter()
             .any(|m| matches!(m.mark, Mark::Missed | Mark::Wrong));
-        let newest = own.last().expect("a node with reviews has a newest one");
-        if !missed || (newest.finished, newest.id) > (failed.finished, failed.id) {
+        if !missed {
             continue;
         }
-        let own: Vec<Review> = own.iter().map(|r| (*r).clone()).collect();
-        let Some(card) = scheduler.card(&own)? else {
-            continue;
-        };
-        if scheduler.recall(&card, failed.finished) < WEAK_RECALL {
-            pulled.entry(edge.from_node).or_default().push(edge.to_node);
+
+        // The weakest prerequisite; on a tie the first in link order.
+        let mut weakest: Option<(Uuid, f32)> = None;
+        for &prerequisite in prerequisites.get(&node.id).into_iter().flatten() {
+            let Some(own) = by_node.get(&prerequisite) else {
+                continue;
+            };
+            let newest = own.last().expect("a node with reviews has a newest one");
+            if (newest.finished, newest.id) > (failed.finished, failed.id) {
+                continue;
+            }
+            let own: Vec<Review> = own.iter().map(|r| (*r).clone()).collect();
+            let Some(card) = scheduler.card(&own)? else {
+                continue;
+            };
+            let recall = scheduler.recall(&card, failed.finished);
+            if weakest.is_none_or(|(_, lowest)| recall < lowest) {
+                weakest = Some((prerequisite, recall));
+            }
+        }
+        if let Some((prerequisite, recall)) = weakest
+            && recall < PULL_RECALL
+        {
+            pulled.entry(prerequisite).or_default().push(node.id);
         }
     }
     Ok(pulled)
@@ -368,13 +392,35 @@ mod tests {
     }
 
     #[test]
-    fn a_well_remembered_prerequisite_is_not_pulled_in() {
+    fn a_prerequisite_reviewed_a_minute_ago_is_not_pulled_in() {
         let (g, vectors, matrices, _) = chain();
         let reviews = [
             review(vectors, 0, Rating::Good),
-            marked(matrices, DAY, Rating::Again, &[Mark::Wrong]),
+            marked(matrices, 60_000, Rating::Again, &[Mark::Wrong]),
         ];
         assert!(pulled(&g, &reviews).is_empty());
+    }
+
+    #[test]
+    fn only_the_weakest_prerequisite_is_pulled_in() {
+        let mut g = MapGraph::new("Calculus");
+        let limits = g.add_node("Limits", 0., 0.);
+        let algebra = g.add_node("Algebra", 100., 0.);
+        let derivatives = g.add_node("Derivatives", 50., 100.);
+        for id in [limits, algebra, derivatives] {
+            g.add_key_point(id, "A point").unwrap();
+        }
+        g.add_requires(limits, derivatives).unwrap();
+        g.add_requires(algebra, derivatives).unwrap();
+        // Limits was reviewed longer ago, so its recall is lower.
+        let reviews = [
+            review(limits, 0, Rating::Good),
+            review(algebra, 20 * DAY, Rating::Good),
+            marked(derivatives, 30 * DAY, Rating::Again, &[Mark::Missed]),
+        ];
+        let all = pulled(&g, &reviews);
+        assert_eq!(all[&limits], [derivatives]);
+        assert_eq!(all.len(), 1);
     }
 
     #[test]
