@@ -15,7 +15,7 @@
         "link.hover": "#b6c9e6",
         "link.active": "#c2d2ea",
         "muted.background": "#46485c",
-        "muted.foreground": "#cfcde0",
+        "muted.foreground": "#bdbbd2",
         "accent.background": "#50526a",
         "accent.foreground": "#eadee8",
         "popover.background": "#3c3e53",
