@@ -21,12 +21,27 @@ pub struct Map {
     pub updated: Millis,
 }
 
+/// One item of a concept's reference checklist. It belongs to a node; the
+/// node's `key_points` list holds the order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPoint {
+    pub id: Uuid,
+    pub text: String,
+    pub created: Millis,
+    pub updated: Millis,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: Uuid,
     pub map_id: Uuid,
     pub title: String,
     pub notes: String,
+    /// The short reference explanation reviews are graded against; empty
+    /// until one is written.
+    pub reference: String,
+    /// The reference as a checklist, in order.
+    pub key_points: Vec<KeyPoint>,
     /// Top-left corner in graph space.
     pub x: f32,
     pub y: f32,
@@ -139,9 +154,13 @@ impl MapGraph {
     /// Nodes and links keep the given order.
     pub fn from_parts(map: Map, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, LoadError> {
         let mut ids = HashSet::new();
+        // A key point belongs to its node's map.
         let records = nodes
             .iter()
-            .map(|n| (n.id, n.map_id))
+            .flat_map(|n| {
+                std::iter::once((n.id, n.map_id))
+                    .chain(n.key_points.iter().map(|k| (k.id, n.map_id)))
+            })
             .chain(edges.iter().map(|e| (e.id, e.map_id)));
         for (id, map_id) in records {
             if map_id != map.id {
@@ -189,7 +208,8 @@ impl MapGraph {
         self.map.updated = now_millis();
     }
 
-    /// Adds a node with empty notes and returns its ID.
+    /// Adds a node with empty notes and reference, and no key points, and
+    /// returns its ID.
     pub fn add_node(&mut self, title: impl Into<String>, x: f32, y: f32) -> Uuid {
         let now = now_millis();
         let id = Uuid::now_v7();
@@ -198,6 +218,8 @@ impl MapGraph {
             map_id: self.map.id,
             title: title.into(),
             notes: String::new(),
+            reference: String::new(),
+            key_points: Vec::new(),
             x,
             y,
             created: now,
@@ -215,6 +237,61 @@ impl MapGraph {
     /// Returns `false` if the map has no such node.
     pub fn set_notes(&mut self, id: Uuid, notes: impl Into<String>) -> bool {
         self.edit_node(id, |n| n.notes = notes.into())
+    }
+
+    /// Returns `false` if the map has no such node.
+    pub fn set_reference(&mut self, id: Uuid, reference: impl Into<String>) -> bool {
+        self.edit_node(id, |n| n.reference = reference.into())
+    }
+
+    /// Appends a key point to the node's checklist and returns its ID, or
+    /// `None` if the map has no such node.
+    pub fn add_key_point(&mut self, node: Uuid, text: impl Into<String>) -> Option<Uuid> {
+        let id = Uuid::now_v7();
+        let text = text.into();
+        self.edit_node(node, |n| {
+            // `edit_node` has already set `updated` to now.
+            let now = n.updated;
+            n.key_points.push(KeyPoint {
+                id,
+                text,
+                created: now,
+                updated: now,
+            });
+        })
+        .then_some(id)
+    }
+
+    /// Returns `false` if the map has no such node, or the node no such key
+    /// point.
+    pub fn set_key_point(&mut self, node: Uuid, point: Uuid, text: impl Into<String>) -> bool {
+        let exists = self
+            .node(node)
+            .is_some_and(|n| n.key_points.iter().any(|k| k.id == point));
+        if !exists {
+            return false;
+        }
+        let text = text.into();
+        self.edit_node(node, |n| {
+            let now = n.updated;
+            if let Some(k) = n.key_points.iter_mut().find(|k| k.id == point) {
+                k.text = text;
+                k.updated = now;
+            }
+        })
+    }
+
+    /// Removes a key point and returns it, or `None` if the map has no such
+    /// node, or the node no such key point.
+    pub fn remove_key_point(&mut self, node: Uuid, point: Uuid) -> Option<KeyPoint> {
+        let index = self
+            .node(node)?
+            .key_points
+            .iter()
+            .position(|k| k.id == point)?;
+        let mut removed = None;
+        self.edit_node(node, |n| removed = Some(n.key_points.remove(index)));
+        removed
     }
 
     /// Returns `false` if the map has no such node.
@@ -270,7 +347,7 @@ impl MapGraph {
             edges,
         } = removed;
         let id = node.id;
-        self.check_new_record(id, node.map_id)?;
+        self.check_new_node(&node)?;
         let now = now_millis();
         node.updated = now;
         self.nodes.insert(index.min(self.nodes.len()), node);
@@ -387,16 +464,35 @@ impl MapGraph {
         if map_id != self.map.id {
             return Err(LoadError::WrongMap(id));
         }
-        let used = self.nodes.iter().any(|n| n.id == id) || self.edges.iter().any(|e| e.id == id);
+        let used = self
+            .nodes
+            .iter()
+            .any(|n| n.id == id || n.key_points.iter().any(|k| k.id == id))
+            || self.edges.iter().any(|e| e.id == id);
         if used {
             return Err(LoadError::DuplicateId(id));
         }
         Ok(())
     }
 
-    /// A copy of the map named `name`, with new IDs for the map, its nodes
-    /// and links, all created now. Titles, notes, positions, links and their
-    /// order are the same.
+    /// Like [`check_new_record`](Self::check_new_record) for a node and its
+    /// key points, which must also have different IDs from each other.
+    fn check_new_node(&self, node: &Node) -> Result<(), LoadError> {
+        self.check_new_record(node.id, node.map_id)?;
+        let mut seen = HashSet::from([node.id]);
+        for k in &node.key_points {
+            self.check_new_record(k.id, node.map_id)?;
+            if !seen.insert(k.id) {
+                return Err(LoadError::DuplicateId(k.id));
+            }
+        }
+        Ok(())
+    }
+
+    /// A copy of the map named `name`, with new IDs for the map, its nodes,
+    /// their key points and links, all created now. Titles, notes,
+    /// references, key points, positions, links and their order are the
+    /// same.
     pub fn duplicate(&self, name: impl Into<String>) -> Self {
         let now = now_millis();
         let map_id = Uuid::now_v7();
@@ -417,6 +513,16 @@ impl MapGraph {
                     map_id,
                     created: now,
                     updated: now,
+                    key_points: n
+                        .key_points
+                        .iter()
+                        .map(|k| KeyPoint {
+                            id: Uuid::now_v7(),
+                            created: now,
+                            updated: now,
+                            ..k.clone()
+                        })
+                        .collect(),
                     ..n.clone()
                 })
                 .collect(),
@@ -444,7 +550,10 @@ impl MapGraph {
     pub(crate) fn without_updated(&self) -> Self {
         let mut g = self.clone();
         g.map.updated = 0;
-        g.nodes.iter_mut().for_each(|n| n.updated = 0);
+        for n in &mut g.nodes {
+            n.updated = 0;
+            n.key_points.iter_mut().for_each(|k| k.updated = 0);
+        }
         g.edges.iter_mut().for_each(|e| e.updated = 0);
         g
     }
@@ -812,6 +921,170 @@ mod tests {
             MapGraph::from_parts(map, nodes, edges),
             Err(LoadError::DuplicateId(id))
         );
+    }
+
+    fn texts(g: &MapGraph, node: Uuid) -> Vec<&str> {
+        let points = &g.node(node).unwrap().key_points;
+        points.iter().map(|k| k.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_new_node_has_no_reference_or_key_points() {
+        let (g, ids) = map_with(&["Vectors"]);
+        let node = g.node(ids[0]).unwrap();
+        assert_eq!(node.reference, "");
+        assert!(node.key_points.is_empty());
+    }
+
+    #[test]
+    fn reference_and_key_points_are_edited() {
+        let (mut g, ids) = map_with(&["Vectors"]);
+        assert!(g.set_reference(ids[0], "Elements of a vector space"));
+        let first = g.add_key_point(ids[0], "Closed under +").unwrap();
+        let second = g.add_key_point(ids[0], "Closed under scaling").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            g.node(ids[0]).unwrap().reference,
+            "Elements of a vector space"
+        );
+        assert_eq!(
+            texts(&g, ids[0]),
+            ["Closed under +", "Closed under scaling"]
+        );
+
+        assert!(g.set_key_point(ids[0], first, "Closed under addition"));
+        assert_eq!(
+            texts(&g, ids[0]),
+            ["Closed under addition", "Closed under scaling"]
+        );
+
+        let removed = g.remove_key_point(ids[0], first).unwrap();
+        assert_eq!(removed.id, first);
+        assert_eq!(removed.text, "Closed under addition");
+        assert_eq!(texts(&g, ids[0]), ["Closed under scaling"]);
+    }
+
+    #[test]
+    fn key_point_edits_bump_updated_and_keep_created() {
+        let (mut g, ids) = map_with(&["Vectors"]);
+        let point = g.add_key_point(ids[0], "one").unwrap();
+        let before = g.node(ids[0]).unwrap().key_points[0].clone();
+        assert_eq!(before.id, point);
+        assert_eq!(before.created, before.updated);
+        assert!(g.set_key_point(ids[0], point, "two"));
+        let after = &g.node(ids[0]).unwrap().key_points[0];
+        assert_eq!(after.created, before.created);
+        assert!(after.updated >= before.updated);
+        assert!(g.node(ids[0]).unwrap().updated >= after.updated);
+        assert!(g.map().updated >= after.updated);
+    }
+
+    #[test]
+    fn key_point_edits_to_something_missing_change_nothing() {
+        let (mut g, ids) = map_with(&["Vectors", "Matrices"]);
+        let point = g.add_key_point(ids[0], "one").unwrap();
+        let missing = Uuid::now_v7();
+        let before = g.clone();
+        assert_eq!(g.add_key_point(missing, "x"), None);
+        assert!(!g.set_reference(missing, "x"));
+        assert!(!g.set_key_point(missing, point, "x"));
+        assert!(!g.set_key_point(ids[0], missing, "x"));
+        // A key point is looked up in its own node only.
+        assert!(!g.set_key_point(ids[1], point, "x"));
+        assert_eq!(g.remove_key_point(missing, point), None);
+        assert_eq!(g.remove_key_point(ids[0], missing), None);
+        assert_eq!(g.remove_key_point(ids[1], point), None);
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn removing_a_node_takes_its_key_points_and_restoring_returns_them() {
+        let (mut g, ids) = mixed_map();
+        g.set_reference(ids[1], "ref");
+        g.add_key_point(ids[1], "one").unwrap();
+        g.add_key_point(ids[1], "two").unwrap();
+        let before = g.without_updated();
+        let removed = g.take_node(ids[1]).unwrap();
+        assert_eq!(removed.node.key_points.len(), 2);
+        g.restore_node(removed).unwrap();
+        assert_eq!(g.without_updated(), before);
+    }
+
+    #[test]
+    fn restoring_a_node_whose_key_point_id_is_taken_changes_nothing() {
+        let (mut g, ids) = mixed_map();
+        g.add_key_point(ids[1], "one").unwrap();
+        let taken = g.add_key_point(ids[3], "other").unwrap();
+        let mut removed = g.take_node(ids[1]).unwrap();
+        removed.node.key_points[0].id = taken;
+        let before = g.clone();
+        assert_eq!(g.restore_node(removed), Err(LoadError::DuplicateId(taken)));
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn restoring_a_node_with_a_repeated_key_point_id_is_refused() {
+        let (mut g, ids) = mixed_map();
+        g.add_key_point(ids[1], "one").unwrap();
+        g.add_key_point(ids[1], "two").unwrap();
+        let mut removed = g.take_node(ids[1]).unwrap();
+        let repeated = removed.node.key_points[0].id;
+        removed.node.key_points[1].id = repeated;
+        let before = g.clone();
+        assert_eq!(
+            g.restore_node(removed),
+            Err(LoadError::DuplicateId(repeated))
+        );
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn from_parts_refuses_a_key_point_id_used_twice() {
+        let (map, mut nodes, edges) = chain_parts();
+        let mut g = MapGraph::new("x");
+        let n = g.add_node("n", 0., 0.);
+        let point = g.add_key_point(n, "one").unwrap();
+        let mut stray = g.node(n).unwrap().key_points[0].clone();
+        stray.text = "same id".into();
+        nodes[0].key_points.push(stray.clone());
+        nodes[1].key_points.push(stray);
+        assert_eq!(
+            MapGraph::from_parts(map, nodes, edges),
+            Err(LoadError::DuplicateId(point))
+        );
+    }
+
+    #[test]
+    fn duplicate_gives_key_points_new_ids() {
+        let (mut g, ids) = map_with(&["a", "b"]);
+        g.set_reference(ids[0], "ref");
+        g.add_key_point(ids[0], "one").unwrap();
+        g.add_key_point(ids[0], "two").unwrap();
+        g.add_key_point(ids[1], "three").unwrap();
+        let copy = g.duplicate("Copy");
+        let old: HashSet<Uuid> = g
+            .nodes()
+            .iter()
+            .flat_map(|n| n.key_points.iter().map(|k| k.id))
+            .collect();
+        assert_eq!(old.len(), 3);
+        for (a, b) in g.nodes().iter().zip(copy.nodes()) {
+            assert_eq!(a.reference, b.reference);
+            let texts = |n: &Node| {
+                n.key_points
+                    .iter()
+                    .map(|k| k.text.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(texts(a), texts(b));
+            assert!(b.key_points.iter().all(|k| !old.contains(&k.id)));
+        }
+        let rebuilt = MapGraph::from_parts(
+            copy.map().clone(),
+            copy.nodes().to_vec(),
+            copy.edges().to_vec(),
+        );
+        assert_eq!(rebuilt, Ok(copy));
     }
 
     #[test]

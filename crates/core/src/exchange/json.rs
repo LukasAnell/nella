@@ -178,6 +178,8 @@ pub fn import(text: &str) -> Result<MapGraph, ImportError> {
             map_id: map.id,
             title: c.title,
             notes: c.notes,
+            reference: String::new(),
+            key_points: Vec::new(),
             x: c.x,
             y: c.y,
             created: c.created,
