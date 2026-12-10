@@ -7,6 +7,7 @@ pub mod model;
 pub mod review;
 pub mod schedule;
 pub mod settings;
+pub mod skill_tree;
 pub mod store;
 
 /// Re-exported so front ends can name record IDs without depending on `uuid`.
