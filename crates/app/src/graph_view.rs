@@ -201,6 +201,9 @@ pub struct LinkPreview {
 pub struct Marks<'a> {
     /// Skill-tree standing per concept; one missing here counts as open.
     pub standings: &'a HashMap<Uuid, Standing>,
+    /// Concepts with a follow-up card still to clear: drawn with a dot in
+    /// the corner. Says nothing about the lock.
+    pub shaky: &'a HashSet<Uuid>,
     pub hovered: Option<Uuid>,
     /// The selected concepts.
     pub selected: &'a HashSet<Uuid>,
@@ -261,6 +264,8 @@ pub struct Scene {
     selected: Vec<bool>,
     /// Per node, in `positions` order.
     states: Vec<State>,
+    /// Per node, in `positions` order: has a follow-up card to clear.
+    shaky: Vec<bool>,
     /// Index into `edges`.
     selected_link: Option<usize>,
     handles: Vec<usize>,
@@ -319,6 +324,11 @@ impl Scene {
                 .nodes()
                 .iter()
                 .map(|n| marks.standings.get(&n.id).map_or(State::Open, |s| s.state))
+                .collect(),
+            shaky: graph
+                .nodes()
+                .iter()
+                .map(|n| marks.shaky.contains(&n.id))
                 .collect(),
             selected_link,
             handles: marks
@@ -438,6 +448,26 @@ impl Scene {
                 border_color,
                 border_style,
             ));
+
+            // A shaky concept has a dot in its top right corner.
+            if self.shaky[i] {
+                let (dot, inset) = (7. * z, 7. * z);
+                let centre = point(
+                    px(f32::from(node_origin.x) + NODE_W * z - inset),
+                    px(f32::from(node_origin.y) + inset),
+                );
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(centre.x - px(dot / 2.), centre.y - px(dot / 2.)),
+                        size(px(dot), px(dot)),
+                    ),
+                    px(dot / 2.),
+                    self.colors.warning,
+                    px(0.),
+                    self.colors.warning,
+                    BorderStyle::Solid,
+                ));
+            }
 
             // One line: imported titles may contain line breaks, which
             // `shape_line` doesn't accept.

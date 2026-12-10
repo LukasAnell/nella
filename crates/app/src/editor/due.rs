@@ -75,6 +75,32 @@ pub(super) fn span(millis: Millis) -> String {
     }
 }
 
+/// The panel line for a concept with follow-up cards still to clear: how
+/// many, and when the next is due. `None` if there are none.
+fn shaky_note(open: &OpenMap, node: Uuid) -> Option<String> {
+    let mut next: Option<Millis> = None;
+    let mut count = 0;
+    for card in open
+        .follow_ups
+        .iter()
+        .filter(|c| c.node_id == node && !c.cleared)
+    {
+        count += 1;
+        next = Some(next.map_or(card.due, |due| due.min(card.due)));
+    }
+    let due = next?;
+    let now = now_millis();
+    let when = if now >= due {
+        "one is due now".to_string()
+    } else {
+        format!("the next is due in {}", span(due - now))
+    };
+    Some(format!(
+        "Shaky: {count} follow-up card{} to clear, {when}.",
+        if count == 1 { "" } else { "s" }
+    ))
+}
+
 /// What the Due list shows for a follow-up card: your note, or that there
 /// was none.
 fn follow_up_note(card: &FollowUp) -> String {
@@ -166,6 +192,9 @@ impl Editor {
     pub(super) fn schedule_note(&self, open: &OpenMap, node: Uuid) -> Option<Vec<String>> {
         let mut lines = self.review_note(open, node)?;
         if let Some(line) = lock_note(open, node) {
+            lines.push(line);
+        }
+        if let Some(line) = shaky_note(open, node) {
             lines.push(line);
         }
         if let Some(dependents) = open.pulled.get(&node) {

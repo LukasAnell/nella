@@ -1214,8 +1214,10 @@ impl Editor {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let standings = open.standings();
+        let shaky = nella_core::card::shaky(&open.follow_ups);
         let marks = Marks {
             standings: &standings,
+            shaky: &shaky,
             hovered: open.hovered,
             selected: &open.selected.nodes,
             selected_link: open.selected.link,
