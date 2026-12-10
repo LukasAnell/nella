@@ -44,7 +44,13 @@ pub struct Standing {
 /// the map's reviews in any order, including ones of deleted concepts
 /// (ignored).
 pub fn standings(graph: &MapGraph, reviews: &[Review]) -> HashMap<Uuid, Standing> {
-    let passed = passed_concepts(reviews);
+    standings_from(graph, &passed_concepts(reviews))
+}
+
+/// [`standings`] from an already worked-out `passed` set (see
+/// [`passed_concepts`]). Cheap enough to call every frame, so a front end can
+/// keep the set and recompute after every edit of the links.
+pub fn standings_from(graph: &MapGraph, passed: &HashSet<Uuid>) -> HashMap<Uuid, Standing> {
     let reviewable: HashSet<Uuid> = graph
         .nodes()
         .iter()
@@ -84,7 +90,7 @@ pub fn standings(graph: &MapGraph, reviews: &[Review]) -> HashMap<Uuid, Standing
 
 /// The concepts whose newest review was not rated Again. Newest by finish
 /// time, then ID, the same order scheduling uses.
-fn passed_concepts(reviews: &[Review]) -> HashSet<Uuid> {
+pub fn passed_concepts(reviews: &[Review]) -> HashSet<Uuid> {
     let mut newest: HashMap<Uuid, &Review> = HashMap::new();
     for review in reviews {
         let replace = newest

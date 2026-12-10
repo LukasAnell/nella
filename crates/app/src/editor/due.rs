@@ -3,7 +3,7 @@
 //! `nella_core::schedule`; this module only keeps its result for the open
 //! map (`OpenMap::cards`) and shows it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -14,6 +14,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::{Millis, now_millis};
 use nella_core::schedule::{ConceptSchedule, Status, concepts};
+use nella_core::skill_tree::{State, passed_concepts};
 
 use super::{Editor, OpenMap, report};
 
@@ -24,6 +25,36 @@ fn schedule_of(open: &OpenMap) -> Vec<ConceptSchedule> {
         Some(cards) => concepts(&open.graph, cards),
         None => concepts(&open.graph, &HashMap::new()),
     }
+}
+
+/// The titles of the prerequisites that hold concept `node` back, as
+/// "Vectors, Matrices"; `None` if it is open.
+pub(super) fn blockers(open: &OpenMap, node: Uuid) -> Option<String> {
+    let standings = open.standings();
+    let standing = standings.get(&node)?;
+    if standing.state == State::Open {
+        return None;
+    }
+    let titles: Vec<&str> = standing
+        .blocked_by
+        .iter()
+        .filter_map(|id| open.graph.node(*id))
+        .map(|n| n.title.as_str())
+        .collect();
+    Some(titles.join(", "))
+}
+
+/// The skill-tree line for the detail panel: why a concept is locked or at
+/// risk. `None` if it is open.
+fn lock_note(open: &OpenMap, node: Uuid) -> Option<String> {
+    let standings = open.standings();
+    let state = standings.get(&node)?.state;
+    let names = blockers(open, node)?;
+    Some(match state {
+        State::Open => return None,
+        State::Locked => format!("Locked: pass {names} first."),
+        State::AtRisk => format!("At risk: {names} was failed or has not been passed."),
+    })
 }
 
 /// A length of time for people: "5 min", "3 h", "4 days".
@@ -56,19 +87,26 @@ impl Editor {
             .store
             .reviews_for_map(open.graph.map().id)
             .map_err(|e| e.to_string())
-            .and_then(|reviews| self.scheduler.cards(&reviews).map_err(|e| e.to_string()));
+            .and_then(|reviews| {
+                let passed = passed_concepts(&reviews);
+                self.scheduler
+                    .cards(&reviews)
+                    .map(|cards| (cards, passed))
+                    .map_err(|e| e.to_string())
+            });
         // On a failure the cache is still filled (empty), so the error is
         // shown once, not on every frame.
-        let cards = worked_out.unwrap_or_else(|e| {
+        let (cards, passed) = worked_out.unwrap_or_else(|e| {
             report(
                 window,
                 cx,
                 format!("Couldn't work out the review schedule: {e}"),
             );
-            HashMap::new()
+            (HashMap::new(), HashSet::new())
         });
         if let Some(open) = &mut self.open {
             open.cards = Some(cards);
+            open.passed = passed;
         }
     }
 
@@ -92,6 +130,15 @@ impl Editor {
     /// The schedule of one concept as lines for the detail panel; `None`
     /// while the cache is being filled.
     pub(super) fn schedule_note(&self, open: &OpenMap, node: Uuid) -> Option<Vec<String>> {
+        let mut lines = self.review_note(open, node)?;
+        if let Some(line) = lock_note(open, node) {
+            lines.push(line);
+        }
+        Some(lines)
+    }
+
+    /// The review part of [`schedule_note`](Self::schedule_note).
+    fn review_note(&self, open: &OpenMap, node: Uuid) -> Option<Vec<String>> {
         let cards = open.cards.as_ref()?;
         let Some(card) = cards.get(&node) else {
             return Some(vec!["Not reviewed yet.".to_string()]);

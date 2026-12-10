@@ -10,6 +10,7 @@ use nella_core::Uuid;
 /// A point in graph space (unzoomed, unpanned), as stored on nodes.
 pub use nella_core::layout::Pos;
 use nella_core::model::{MapGraph, Node};
+use nella_core::skill_tree::{Standing, State};
 
 /// Node size in graph units; the same as `layout::Spacing::default()`.
 pub const NODE_W: f32 = 140.;
@@ -198,6 +199,8 @@ pub struct LinkPreview {
 
 /// What the canvas highlights on top of the map.
 pub struct Marks<'a> {
+    /// Skill-tree standing per concept; one missing here counts as open.
+    pub standings: &'a HashMap<Uuid, Standing>,
     pub hovered: Option<Uuid>,
     /// The selected concepts.
     pub selected: &'a HashSet<Uuid>,
@@ -218,6 +221,7 @@ pub struct Colors {
     edge: Hsla,
     accent: Hsla,
     danger: Hsla,
+    warning: Hsla,
     background: Hsla,
 }
 
@@ -231,6 +235,7 @@ impl Colors {
             edge: theme.muted_foreground,
             accent: theme.primary,
             danger: theme.danger,
+            warning: theme.warning,
             background: theme.background,
         }
     }
@@ -254,6 +259,8 @@ pub struct Scene {
     hovered: Option<usize>,
     /// Per node, in `positions` order.
     selected: Vec<bool>,
+    /// Per node, in `positions` order.
+    states: Vec<State>,
     /// Index into `edges`.
     selected_link: Option<usize>,
     handles: Vec<usize>,
@@ -307,6 +314,11 @@ impl Scene {
                 .nodes()
                 .iter()
                 .map(|n| marks.selected.contains(&n.id))
+                .collect(),
+            states: graph
+                .nodes()
+                .iter()
+                .map(|n| marks.standings.get(&n.id).map_or(State::Open, |s| s.state))
                 .collect(),
             selected_link,
             handles: marks
@@ -397,11 +409,26 @@ impl Scene {
                 .as_ref()
                 .and_then(|link| link.target)
                 .filter(|&(target, _)| target == i);
+            // A locked concept has a dashed border and muted text, an at-risk
+            // one a warning-coloured border; selecting or linking wins.
+            let state = self.states[i];
             let (border_width, border_color) = match link_target {
                 Some((_, true)) => (2., self.colors.accent),
                 Some((_, false)) => (2., self.colors.danger),
                 None if self.selected[i] => (2., self.colors.accent),
+                None if state == State::AtRisk => (2., self.colors.warning),
                 None => (1., self.colors.border),
+            };
+            let border_style =
+                if state == State::Locked && link_target.is_none() && !self.selected[i] {
+                    BorderStyle::Dashed
+                } else {
+                    BorderStyle::Solid
+                };
+            let text_color = if state == State::Locked {
+                self.colors.edge
+            } else {
+                self.colors.text
             };
             window.paint_quad(quad(
                 node_bounds,
@@ -409,7 +436,7 @@ impl Scene {
                 background,
                 px(border_width),
                 border_color,
-                BorderStyle::Solid,
+                border_style,
             ));
 
             // One line: imported titles may contain line breaks, which
@@ -418,7 +445,7 @@ impl Scene {
             let run = TextRun {
                 len: title.len(),
                 font: font.clone(),
-                color: self.colors.text,
+                color: text_color,
                 background_color: None,
                 underline: None,
                 strikethrough: None,

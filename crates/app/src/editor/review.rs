@@ -8,6 +8,7 @@
 //! if the concept changes meanwhile (a Generate answer arriving, say).
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextView;
@@ -20,9 +21,11 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::{Millis, Node, now_millis};
 use nella_core::review::{Mark, Rating, Review, suggest_rating};
+use nella_core::skill_tree::State;
 
 use crate::math;
 
+use super::due::blockers;
 use super::{Editor, Selection, report};
 
 /// A review in progress. Dropped with the map when another one is opened.
@@ -113,9 +116,61 @@ impl Editor {
         self.begin_review(node, window, cx);
     }
 
+    /// Starts a review of concept `id`. If the concept is locked (a
+    /// prerequisite isn't passed) it asks first: the lock is soft, so
+    /// "Review anyway" goes on.
+    pub(super) fn begin_review(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let held_back = self.open.as_ref().and_then(|open| {
+            let locked = open
+                .standings()
+                .get(&id)
+                .is_some_and(|s| s.state == State::Locked);
+            if locked { blockers(open, id) } else { None }
+        });
+        let Some(names) = held_back else {
+            self.begin_review_now(id, window, cx);
+            return;
+        };
+        let editor = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let editor = editor.clone();
+            dialog
+                .title("This concept is locked")
+                .child(div().child(format!(
+                    "{names} hasn't been passed yet. You can review this concept anyway, but the prerequisite may be the better place to start."
+                )))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cancel-locked-review")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("review-locked")
+                                .primary()
+                                .label("Review anyway")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    // After the dialog has gone, so the answer
+                                    // field keeps the focus it asks for.
+                                    let editor = editor.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        editor
+                                            .update(cx, |this, cx| {
+                                                this.begin_review_now(id, window, cx)
+                                            })
+                                            .ok();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// Starts a review of concept `id` and selects it, so the graph comes
     /// back with it selected.
-    pub(super) fn begin_review(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_review_now(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let timer_minutes = self.settings.review_timer_minutes();
         let Some(open) = &mut self.open else {
             return;

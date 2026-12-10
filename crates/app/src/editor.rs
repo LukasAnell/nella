@@ -21,6 +21,7 @@ use nella_core::layout::{self, LayoutError, Spacing};
 use nella_core::model::{Map, MapGraph};
 use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
+use nella_core::skill_tree::{self, Standing};
 use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
@@ -173,9 +174,24 @@ struct OpenMap {
     /// reviews. `None` until `Editor::sync_cards` fills it; saving a review
     /// empties it again.
     cards: Option<HashMap<Uuid, Card>>,
+    /// The concepts whose newest review was not Again, filled together with
+    /// `cards`. The skill-tree standing is worked out from it and the
+    /// current links on every frame, so editing a link updates the map at
+    /// once.
+    passed: HashSet<Uuid>,
 }
 
 impl OpenMap {
+    /// Open, locked or at risk for every concept. Empty (everything open)
+    /// until `sync_cards` has read the reviews, so the map doesn't flash
+    /// locked for a frame.
+    fn standings(&self) -> HashMap<Uuid, Standing> {
+        if self.cards.is_none() {
+            return HashMap::new();
+        }
+        skill_tree::standings_from(&self.graph, &self.passed)
+    }
+
     fn new(graph: MapGraph) -> Self {
         Self {
             graph,
@@ -191,6 +207,7 @@ impl OpenMap {
             generating: None,
             review: None,
             cards: None,
+            passed: HashSet::new(),
         }
     }
 
@@ -1177,7 +1194,9 @@ impl Editor {
     fn graph_pane(&self, open: &OpenMap, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
+        let standings = open.standings();
         let marks = Marks {
+            standings: &standings,
             hovered: open.hovered,
             selected: &open.selected.nodes,
             selected_link: open.selected.link,
