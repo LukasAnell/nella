@@ -85,12 +85,14 @@ It counts in **Due (n)** and is listed under "Pulled in by a failed review" unti
 A Hard review pulls nothing in.
 When you mark a key point ⚠, a line appears under it where you can write what you said that was wrong.
 That makes a **follow-up card** for the key point.
+If you mixed it up with another concept, pick that concept under the note ("Mixed up with…").
+After you save the review, nella offers to link the two as **related** concepts (unless they are already linked).
 A day later it shows in **Due (n)** under "Follow-up cards for ⚠ marks".
 **Answer** shows your note; you explain from memory why it was wrong, see the key point, and grade yourself ✓ or ✗.
 A card is cleared after two ✓ answers in a row, at least a day apart; a ✗ starts the count over.
 Marking the same key point ⚠ again in a later review replaces its card.
 Follow-up cards don't change whether a concept is passed or locked.
-The JSON export carries the notes and the card answers as well as the review history, so a backup restores them.
+The JSON export carries the notes, the concepts picked under "Mixed up with…" and the card answers as well as the review history, so a backup restores them.
 A JSON file whose map is already in nella is imported as a copy with no history.
 Reviews of concepts that have been deleted are not exported.
 CSV and Markdown carry no reviews.
