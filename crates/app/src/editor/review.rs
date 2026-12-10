@@ -13,6 +13,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
+use std::time::{Duration, Instant};
+
 use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::{Millis, Node, now_millis};
@@ -34,6 +36,11 @@ pub(super) struct Reviewing {
     rating: Option<Rating>,
     /// "I don't know where to start" was pressed.
     gave_up: bool,
+    /// When the timer runs out; `None` if there is no timer (Settings).
+    deadline: Option<Instant>,
+    /// Redraws the screen while the timer counts down. Dropped (and so
+    /// stopped) with the review.
+    _ticker: Option<Task<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +113,7 @@ impl Editor {
     /// Starts a review of concept `id` and selects it, so the graph comes
     /// back with it selected.
     pub(super) fn begin_review(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let timer_minutes = self.settings.review_timer_minutes();
         let Some(open) = &mut self.open else {
             return;
         };
@@ -130,6 +138,26 @@ impl Editor {
         });
         answer.update(cx, |state, cx| state.focus(window, cx));
         open.selected = Selection::node(id);
+        let deadline = timer_minutes
+            .map(|minutes| Instant::now() + Duration::from_secs(u64::from(minutes) * 60));
+        // Ask for a redraw twice a second while the countdown shows; it
+        // stops when the time is up or the reveal comes.
+        let ticker = deadline.map(|deadline| {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let going = this.update_in(cx, |this, _, cx| {
+                        cx.notify();
+                        this.timer_running(deadline)
+                    });
+                    if !going.unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+        });
         open.review = Some(Reviewing {
             marks: vec![None; node.key_points.len()],
             node,
@@ -138,8 +166,21 @@ impl Editor {
             answer,
             rating: None,
             gave_up: false,
+            deadline,
+            _ticker: ticker,
         });
         cx.notify();
+    }
+
+    /// Whether the review screen still needs the countdown redrawn: it is
+    /// still being explained and the time isn't up.
+    fn timer_running(&self, deadline: Instant) -> bool {
+        Instant::now() < deadline
+            && self
+                .open
+                .as_ref()
+                .and_then(|o| o.review.as_ref())
+                .is_some_and(|r| r.stage == Stage::Explain)
     }
 
     /// "Show the reference": ends the explaining.
@@ -270,6 +311,42 @@ impl Editor {
         let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
         let title = SharedString::from(review.node.title.clone());
 
+        // The countdown, if there is a timer: muted while it runs, then red.
+        let danger = theme.danger;
+        let timer_line = review.deadline.map(|deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(danger)
+                    .child("Time's up")
+            } else {
+                let secs = left.as_secs_f64().ceil() as u64;
+                div().text_color(muted).child(format!(
+                    "Time left {:02}:{:02}",
+                    secs / 60,
+                    secs % 60
+                ))
+            }
+        });
+        // Pasting is blocked unless Settings allow it: an answer is meant to
+        // come from memory. The hook swallows the paste (keyboard and menu).
+        let answer_box = Textarea::new(&review.answer);
+        let answer_box = if self.settings.allow_paste() {
+            answer_box
+        } else {
+            answer_box.on_paste(|_, window, cx| {
+                window.push_notification(
+                    Notification::info(
+                        "Pasting is turned off for review answers. You can allow it under \
+                         Settings…",
+                    ),
+                    cx,
+                );
+                true
+            })
+        };
+
         let body =
             match review.stage {
                 Stage::Explain => v_flex()
@@ -280,7 +357,8 @@ impl Editor {
                     .child(heading(
                         "The reference, your sources and your past attempts are hidden.",
                     ))
-                    .child(Textarea::new(&review.answer))
+                    .children(timer_line)
+                    .child(answer_box)
                     .child(
                         h_flex()
                             .gap_2()

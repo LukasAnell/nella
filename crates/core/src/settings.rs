@@ -17,7 +17,14 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     gemini_api_key: Option<String>,
     gemini_model: Option<String>,
+    /// Pasting into a review's answer box is blocked unless this is set.
+    allow_paste: bool,
+    /// Length of the review timer in minutes; 0 means no timer.
+    review_timer_minutes: u32,
 }
+
+/// The longest review timer the settings accept, in minutes.
+pub const MAX_TIMER_MINUTES: u32 = 240;
 
 /// Why the settings file couldn't be read or written.
 #[derive(Debug)]
@@ -81,6 +88,28 @@ impl Settings {
         self.gemini_model = keep(model);
     }
 
+    /// Whether pasting into a review's answer is allowed. Off by default: a
+    /// review is meant to come from memory.
+    pub fn allow_paste(&self) -> bool {
+        self.allow_paste
+    }
+
+    pub fn set_allow_paste(&mut self, allow: bool) {
+        self.allow_paste = allow;
+    }
+
+    /// The review timer in minutes, or `None` for no timer (the default).
+    /// A hand-edited value above [`MAX_TIMER_MINUTES`] reads as the maximum.
+    pub fn review_timer_minutes(&self) -> Option<u32> {
+        Some(self.review_timer_minutes.min(MAX_TIMER_MINUTES)).filter(|&m| m > 0)
+    }
+
+    /// Sets the review timer; `None` or 0 turns it off, more than
+    /// [`MAX_TIMER_MINUTES`] is cut to that.
+    pub fn set_review_timer_minutes(&mut self, minutes: Option<u32>) {
+        self.review_timer_minutes = minutes.unwrap_or(0).min(MAX_TIMER_MINUTES);
+    }
+
     /// Reads the settings file. A file that doesn't exist yet gives the
     /// defaults (nothing set).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
@@ -140,6 +169,8 @@ impl fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("gemini_api_key", &self.gemini_api_key().map(|_| "<set>"))
             .field("gemini_model", &self.gemini_model())
+            .field("allow_paste", &self.allow_paste())
+            .field("review_timer_minutes", &self.review_timer_minutes())
             .finish()
     }
 }
@@ -262,6 +293,45 @@ mod tests {
         filled().save(dir.file()).unwrap();
         let mode = fs::metadata(dir.file()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn pasting_is_blocked_and_the_timer_is_off_by_default() {
+        let s = Settings::default();
+        assert!(!s.allow_paste());
+        assert_eq!(s.review_timer_minutes(), None);
+        // A file from before these settings existed reads the same.
+        let old: Settings = serde_json::from_str(r#"{"gemini_model": "m"}"#).unwrap();
+        assert!(!old.allow_paste());
+        assert_eq!(old.review_timer_minutes(), None);
+    }
+
+    #[test]
+    fn paste_and_timer_settings_are_saved_and_loaded() {
+        let dir = TempDir::new();
+        let mut s = filled();
+        s.set_allow_paste(true);
+        s.set_review_timer_minutes(Some(15));
+        s.save(dir.file()).unwrap();
+
+        let loaded = Settings::load(dir.file()).unwrap();
+        assert!(loaded.allow_paste());
+        assert_eq!(loaded.review_timer_minutes(), Some(15));
+        assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn the_timer_is_off_at_zero_and_capped_at_the_maximum() {
+        let mut s = Settings::default();
+        s.set_review_timer_minutes(Some(0));
+        assert_eq!(s.review_timer_minutes(), None);
+        s.set_review_timer_minutes(Some(MAX_TIMER_MINUTES + 1));
+        assert_eq!(s.review_timer_minutes(), Some(MAX_TIMER_MINUTES));
+        s.set_review_timer_minutes(None);
+        assert_eq!(s.review_timer_minutes(), None);
+        // A hand-edited file can't go past the cap either.
+        let edited: Settings = serde_json::from_str(r#"{"review_timer_minutes": 99999}"#).unwrap();
+        assert_eq!(edited.review_timer_minutes(), Some(MAX_TIMER_MINUTES));
     }
 
     #[test]
