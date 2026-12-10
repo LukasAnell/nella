@@ -9,12 +9,17 @@ use gpui_kit::*;
 use nella_core::Uuid;
 /// A point in graph space (unzoomed, unpanned), as stored on nodes.
 pub use nella_core::layout::Pos;
-use nella_core::model::MapGraph;
+use nella_core::model::{MapGraph, Node};
 
 /// Node size in graph units; the same as `layout::Spacing::default()`.
 pub const NODE_W: f32 = 140.;
 pub const NODE_H: f32 = 36.;
 const ARROW: f32 = 8.;
+/// Radius of the link handle on a hovered concept, in graph units.
+const HANDLE_R: f32 = 5.;
+/// The handle can be grabbed this far from its centre, in pixels, so it
+/// stays easy to hit when zoomed out.
+const HANDLE_GRAB: f32 = 8.;
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 3.;
 
@@ -78,6 +83,43 @@ pub fn hit_test(graph: &MapGraph, (x, y): Pos) -> Option<Uuid> {
         .map(|n| n.id)
 }
 
+/// Where a concept's link handle sits: the middle of its bottom edge, where
+/// its outgoing links start.
+fn handle_center(x: f32, y: f32) -> Pos {
+    (x + NODE_W / 2., y + NODE_H)
+}
+
+/// Where links into a concept end: the middle of its top edge.
+fn top_center(x: f32, y: f32) -> Pos {
+    (x + NODE_W / 2., y)
+}
+
+/// Whether a graph-space point is on the link handle of `node`.
+pub fn on_handle(node: &Node, (x, y): Pos, zoom: f32) -> bool {
+    let (hx, hy) = handle_center(node.x, node.y);
+    let reach = HANDLE_R.max(HANDLE_GRAB / zoom);
+    (x - hx).powi(2) + (y - hy).powi(2) <= reach * reach
+}
+
+/// A link being dragged out of a concept's handle.
+pub struct LinkPreview {
+    /// The prerequisite the drag started from.
+    pub from: Uuid,
+    /// The pointer, in graph space.
+    pub to: Pos,
+    /// The concept under the pointer, and whether linking to it is allowed.
+    pub target: Option<(Uuid, bool)>,
+}
+
+/// What the canvas highlights on top of the map.
+pub struct Marks {
+    pub hovered: Option<Uuid>,
+    pub selected: Option<Uuid>,
+    /// The concept whose link handle is shown.
+    pub handle: Option<Uuid>,
+    pub link: Option<LinkPreview>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Colors {
     node: Hsla,
@@ -86,6 +128,8 @@ pub struct Colors {
     text: Hsla,
     edge: Hsla,
     accent: Hsla,
+    danger: Hsla,
+    background: Hsla,
 }
 
 impl Colors {
@@ -97,8 +141,17 @@ impl Colors {
             text: theme.foreground,
             edge: theme.muted_foreground,
             accent: theme.primary,
+            danger: theme.danger,
+            background: theme.background,
         }
     }
+}
+
+/// A [`LinkPreview`] with nodes as indices into [`Scene::positions`].
+struct ScenePreview {
+    from: usize,
+    to: Pos,
+    target: Option<(usize, bool)>,
 }
 
 /// Everything painting needs, copied out of the open map each frame (the
@@ -111,25 +164,30 @@ pub struct Scene {
     viewport: Viewport,
     hovered: Option<usize>,
     selected: Option<usize>,
+    handle: Option<usize>,
+    link: Option<ScenePreview>,
     colors: Colors,
 }
 
 impl Scene {
-    pub fn new(
-        graph: &MapGraph,
-        viewport: Viewport,
-        hovered: Option<Uuid>,
-        selected: Option<Uuid>,
-        colors: Colors,
-    ) -> Self {
+    pub fn new(graph: &MapGraph, viewport: Viewport, marks: &Marks, colors: Colors) -> Self {
         let index: HashMap<Uuid, usize> = graph
             .nodes()
             .iter()
             .enumerate()
             .map(|(i, n)| (n.id, i))
             .collect();
-        // A hovered or selected node that no longer exists is just not shown.
+        // A marked node that no longer exists is just not shown.
         let find = |id: Option<Uuid>| id.and_then(|id| index.get(&id).copied());
+        let link = marks.link.as_ref().and_then(|link| {
+            Some(ScenePreview {
+                from: find(Some(link.from))?,
+                to: link.to,
+                target: link
+                    .target
+                    .and_then(|(id, allowed)| Some((find(Some(id))?, allowed))),
+            })
+        });
         Self {
             titles: graph
                 .nodes()
@@ -143,13 +201,51 @@ impl Scene {
                 .filter_map(|e| Some((*index.get(&e.from_node)?, *index.get(&e.to_node)?)))
                 .collect(),
             viewport,
-            hovered: find(hovered),
-            selected: find(selected),
+            hovered: find(marks.hovered),
+            selected: find(marks.selected),
+            handle: find(marks.handle),
+            link,
             colors,
         }
     }
 
-    /// Paints links, then nodes on top. An empty map paints nothing.
+    /// A link curving down from `from` (bottom of the prerequisite) to an
+    /// arrow tip at `to` (top of the dependent), both in graph space.
+    fn paint_link(
+        &self,
+        origin: Point<Pixels>,
+        (from, to): (Pos, Pos),
+        color: Hsla,
+        width: f32,
+        window: &mut Window,
+    ) {
+        let view = self.viewport;
+        let tip = (to.0, to.1 - ARROW);
+        let bend = ((tip.1 - from.1).abs() / 2.).max(20.);
+
+        let mut line = PathBuilder::stroke(px(width * view.zoom));
+        line.move_to(view.to_screen(origin, from));
+        line.cubic_bezier_to(
+            view.to_screen(origin, tip),
+            view.to_screen(origin, (from.0, from.1 + bend)),
+            view.to_screen(origin, (tip.0, tip.1 - bend)),
+        );
+        if let Ok(path) = line.build() {
+            window.paint_path(path, color);
+        }
+
+        let mut head = PathBuilder::fill();
+        head.move_to(view.to_screen(origin, to));
+        head.line_to(view.to_screen(origin, (to.0 - 5., tip.1)));
+        head.line_to(view.to_screen(origin, (to.0 + 5., tip.1)));
+        head.close();
+        if let Ok(path) = head.build() {
+            window.paint_path(path, color);
+        }
+    }
+
+    /// Paints links, then nodes on top, then the link handle and a link
+    /// being dragged. An empty map paints nothing.
     pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let origin = bounds.origin;
         let view = &self.viewport;
@@ -159,37 +255,14 @@ impl Scene {
         for &(a, b) in &self.edges {
             let (ax, ay) = self.positions[a];
             let (bx, by) = self.positions[b];
-            let from = (ax + NODE_W / 2., ay + NODE_H);
-            let to = (bx + NODE_W / 2., by);
-            let tip = (to.0, to.1 - ARROW);
-            let bend = ((tip.1 - from.1).abs() / 2.).max(20.);
             let highlighted = active(a) || active(b);
-            let color = if highlighted {
-                self.colors.accent
+            let (color, width) = if highlighted {
+                (self.colors.accent, 2.)
             } else {
-                self.colors.edge
+                (self.colors.edge, 1.25)
             };
-
-            let width = if highlighted { 2. } else { 1.25 };
-            let mut line = PathBuilder::stroke(px(width * z));
-            line.move_to(view.to_screen(origin, from));
-            line.cubic_bezier_to(
-                view.to_screen(origin, tip),
-                view.to_screen(origin, (from.0, from.1 + bend)),
-                view.to_screen(origin, (tip.0, tip.1 - bend)),
-            );
-            if let Ok(path) = line.build() {
-                window.paint_path(path, color);
-            }
-
-            let mut head = PathBuilder::fill();
-            head.move_to(view.to_screen(origin, to));
-            head.line_to(view.to_screen(origin, (to.0 - 5., tip.1)));
-            head.line_to(view.to_screen(origin, (to.0 + 5., tip.1)));
-            head.close();
-            if let Ok(path) = head.build() {
-                window.paint_path(path, color);
-            }
+            let ends = (handle_center(ax, ay), top_center(bx, by));
+            self.paint_link(origin, ends, color, width, window);
         }
 
         let font = window.text_style().font();
@@ -203,10 +276,16 @@ impl Scene {
             } else {
                 self.colors.node
             };
-            let (border_width, border_color) = if self.selected == Some(i) {
-                (2., self.colors.accent)
-            } else {
-                (1., self.colors.border)
+            let link_target = self
+                .link
+                .as_ref()
+                .and_then(|link| link.target)
+                .filter(|&(target, _)| target == i);
+            let (border_width, border_color) = match link_target {
+                Some((_, true)) => (2., self.colors.accent),
+                Some((_, false)) => (2., self.colors.danger),
+                None if self.selected == Some(i) => (2., self.colors.accent),
+                None => (1., self.colors.border),
             };
             window.paint_quad(quad(
                 node_bounds,
@@ -243,6 +322,38 @@ impl Scene {
                     cx,
                 )
                 .ok();
+        }
+
+        // A link being dragged: snaps to the top of an allowed target, red
+        // over a refused one, otherwise follows the pointer.
+        if let Some(link) = &self.link {
+            let (fx, fy) = self.positions[link.from];
+            let (end, color) = match link.target {
+                Some((target, true)) => {
+                    let (tx, ty) = self.positions[target];
+                    (top_center(tx, ty), self.colors.accent)
+                }
+                Some((_, false)) => (link.to, self.colors.danger),
+                None => (link.to, self.colors.edge),
+            };
+            self.paint_link(origin, (handle_center(fx, fy), end), color, 2., window);
+        }
+
+        // The handle to drag links from (stays on the source while linking).
+        let handle = self.link.as_ref().map(|link| link.from).or(self.handle);
+        if let Some(n) = handle {
+            let (nx, ny) = self.positions[n];
+            let r = HANDLE_R * z;
+            let center = view.to_screen(origin, handle_center(nx, ny));
+            let corner = point(center.x - px(r), center.y - px(r));
+            window.paint_quad(quad(
+                Bounds::new(corner, size(px(2. * r), px(2. * r))),
+                px(r),
+                self.colors.accent,
+                px(1.5),
+                self.colors.background,
+                BorderStyle::Solid,
+            ));
         }
     }
 }

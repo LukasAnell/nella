@@ -15,7 +15,9 @@ use nella_core::history::History;
 use nella_core::model::{Map, MapGraph};
 use nella_core::store::Store;
 
-use crate::graph_view::{self, Colors, NODE_H, NODE_W, Pos, Scene, Viewport};
+use crate::graph_view::{
+    self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport,
+};
 
 /// Title of a concept that has just been added.
 const NEW_CONCEPT: &str = "New concept";
@@ -27,6 +29,13 @@ enum Drag {
     /// Moving a concept. `grab` is where in the node the pointer took hold
     /// (graph units); `from` is where the node was when the drag began.
     Node { id: Uuid, grab: Pos, from: Pos },
+    /// Dragging a requires-link out of concept `from`'s handle. `to` is the
+    /// pointer (graph units); `target` the other concept under it, if any.
+    Link {
+        from: Uuid,
+        to: Pos,
+        target: Option<Uuid>,
+    },
 }
 
 /// A concept whose title is being edited in a field over its node.
@@ -442,6 +451,20 @@ impl Editor {
             return;
         };
         let at = open.viewport.to_graph(origin, event.position);
+        // The handle (shown on the hovered concept) starts a link.
+        let handle = open
+            .hovered
+            .and_then(|id| open.graph.node(id))
+            .filter(|node| graph_view::on_handle(node, at, open.viewport.zoom));
+        if let Some(node) = handle {
+            open.drag = Some(Drag::Link {
+                from: node.id,
+                to: at,
+                target: None,
+            });
+            cx.notify();
+            return;
+        }
         let hit = graph_view::hit_test(&open.graph, at).and_then(|id| open.graph.node(id));
         match hit {
             Some(node) if event.click_count == 2 => {
@@ -487,7 +510,17 @@ impl Editor {
             return;
         }
         let at = open.viewport.to_graph(origin, event.position);
-        let hovered = graph_view::hit_test(&open.graph, at);
+        // The handle sticks out below its concept: keep that concept hovered
+        // while the pointer is on it, or the handle would vanish.
+        let on_its_handle = open
+            .hovered
+            .and_then(|id| open.graph.node(id))
+            .is_some_and(|node| graph_view::on_handle(node, at, open.viewport.zoom));
+        let hovered = if on_its_handle {
+            open.hovered
+        } else {
+            graph_view::hit_test(&open.graph, at)
+        };
         if hovered != open.hovered {
             open.hovered = hovered;
             cx.notify();
@@ -543,6 +576,11 @@ impl Editor {
                 let at = open.viewport.to_graph(origin, event.position);
                 open.graph.move_node(*id, at.0 - grab.0, at.1 - grab.1);
             }
+            Some(Drag::Link { from, to, target }) => {
+                let at = open.viewport.to_graph(origin, event.position);
+                *to = at;
+                *target = graph_view::hit_test(&open.graph, at).filter(|id| id != from);
+            }
             None => {}
         }
         cx.notify();
@@ -556,7 +594,9 @@ impl Editor {
     }
 
     /// Ends the current drag, if any. A moved node becomes one undo step and
-    /// is saved; a click without movement changes nothing.
+    /// is saved; a click without movement changes nothing. A link dropped on
+    /// another concept is added (one undo step, saved) or, if refused, the
+    /// reason is shown.
     fn finish_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
@@ -564,12 +604,23 @@ impl Editor {
         let Some(drag) = open.drag.take() else {
             return;
         };
-        if let Drag::Node { id, from, .. } = drag {
-            let moved = open.graph.node(id).is_some_and(|n| (n.x, n.y) != from);
-            if moved {
-                open.history.record_move(&open.graph, id, from);
-                self.save_open(window, cx);
+        match drag {
+            Drag::Node { id, from, .. } => {
+                let moved = open.graph.node(id).is_some_and(|n| (n.x, n.y) != from);
+                if moved {
+                    open.history.record_move(&open.graph, id, from);
+                    self.save_open(window, cx);
+                }
             }
+            Drag::Link {
+                from,
+                target: Some(to),
+                ..
+            } => match open.history.add_requires(&mut open.graph, from, to) {
+                Ok(_) => self.save_open(window, cx),
+                Err(e) => report(window, cx, format!("Can't link these concepts: {e}.")),
+            },
+            Drag::Link { target: None, .. } | Drag::Pan { .. } => {}
         }
         cx.notify();
     }
@@ -609,13 +660,21 @@ impl Editor {
     fn graph_pane(&self, open: &OpenMap, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
-        let scene = Scene::new(
-            &open.graph,
-            open.viewport,
-            open.hovered,
-            open.selected,
-            Colors::new(theme),
-        );
+        let marks = Marks {
+            hovered: open.hovered,
+            selected: open.selected,
+            // The handle shows on the hovered concept, but not mid-drag.
+            handle: open.hovered.filter(|_| open.drag.is_none()),
+            link: match &open.drag {
+                Some(Drag::Link { from, to, target }) => Some(LinkPreview {
+                    from: *from,
+                    to: *to,
+                    target: target.map(|t| (t, open.graph.check_requires(*from, t).is_ok())),
+                }),
+                _ => None,
+            },
+        };
+        let scene = Scene::new(&open.graph, open.viewport, &marks, Colors::new(theme));
         let summary = match (open.graph.nodes().len(), open.graph.edges().len()) {
             (0, _) => "No concepts yet: double-click the canvas to add one".to_string(),
             (nodes, edges) => format!(
