@@ -32,14 +32,16 @@ A link points from a prerequisite to the concept that needs it; cycles are not a
 | Select all  | Ctrl+A                                             |
 
 Shortcuts work when the canvas has focus.
-The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map** and **Import…**.
+The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map**, **Import…** and, at the bottom, **Settings…**.
 
 Select one concept and a panel opens on the right.
 There you write the concept's **reference** (a short explanation) and its **key points** (the checklist a review will be graded against). Changes are saved as you type, and the header's **Undo** / **Redo** cover them.
 Inside a panel field, Ctrl+Z undoes only that field's typing.
 
 **Generate** asks Google's Gemini to write the reference and key points.
-It needs your own API key and a model name, set as environment variables before you start nella: `GEMINI_API_KEY` and `NELLA_GEMINI_MODEL`.
+It needs your own API key and a model name, which you enter under **Settings…** in the sidebar.
+nella keeps them in plain text in `~/.config/nella/settings.json`, in a file only your user account can read, and not in the maps database.
+A field left empty in Settings falls back to the environment variable `GEMINI_API_KEY` or `NELLA_GEMINI_MODEL`.
 Generate sends the concept's title, the map's name and the titles of the concept's prerequisites to Google, and nothing else.
 On Google's free tier, Google may use what you send.
 If the concept already has a reference or key points, nella asks before replacing them, and one **Undo** brings the old text back until you open another map.
