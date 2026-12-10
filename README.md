@@ -82,6 +82,8 @@ Each saved review is kept with your answer and marks.
 **History** in the panel lists the past reviews of the concept, newest first, with each rating, answer and mark.
 nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time (you can change that under **Settings…**), and never sooner than a day after the last one.
 The panel shows when the concept is due and about how likely you are to recall it now.
+On the map the title of a reviewed concept grows fainter as that chance falls: it is a little fainter when the concept comes due, and faintest at about 80% or less.
+The title is drawn in full while you point at the concept or have it selected; concepts you have not reviewed, and locked ones, never fade.
 
 A link from a prerequisite to a concept means the concept requires it.
 A concept is **locked** until each of its prerequisites has been passed, which means its newest review was not rated Again.
