@@ -691,7 +691,7 @@ impl Editor {
         };
         let at = open.viewport.to_graph(origin, event.position);
         // Concepts first, as they paint over links.
-        match graph_view::hit_test(&open.graph, at) {
+        match graph_view::hit_test(&open.graph, &open.selected.nodes, at) {
             Some(id) if open.selected.nodes.contains(&id) => {}
             Some(id) => open.selected = Selection::node(id),
             None => {
@@ -860,7 +860,7 @@ impl Editor {
             return;
         }
         let shift = event.modifiers.shift;
-        match graph_view::hit_test(&open.graph, at) {
+        match graph_view::hit_test(&open.graph, &open.selected.nodes, at) {
             Some(id) if event.click_count == 2 => {
                 self.start_rename(id, window, cx);
                 return;
@@ -925,7 +925,7 @@ impl Editor {
         let hovered = if on_its_handle {
             open.hovered
         } else {
-            graph_view::hit_test(&open.graph, at)
+            graph_view::hit_test(&open.graph, &open.selected.nodes, at)
         };
         if hovered != open.hovered {
             open.hovered = hovered;
@@ -994,7 +994,8 @@ impl Editor {
             Some(Drag::Link { from, to, target }) => {
                 let at = open.viewport.to_graph(origin, event.position);
                 *to = at;
-                *target = graph_view::hit_test(&open.graph, at).filter(|id| id != from);
+                *target = graph_view::hit_test(&open.graph, &open.selected.nodes, at)
+                    .filter(|id| id != from);
             }
             None => {}
         }

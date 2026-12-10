@@ -80,13 +80,19 @@ impl Viewport {
     }
 }
 
-/// Topmost node under a graph-space point (later nodes paint on top).
-pub fn hit_test(graph: &MapGraph, (x, y): Pos) -> Option<Uuid> {
-    graph
-        .nodes()
-        .iter()
-        .rev()
-        .find(|n| x >= n.x && x <= n.x + NODE_W && y >= n.y && y <= n.y + NODE_H)
+/// Topmost node under a graph-space point, in paint order: selected nodes
+/// paint over the others, and later nodes over earlier ones.
+pub fn hit_test(graph: &MapGraph, selected: &HashSet<Uuid>, (x, y): Pos) -> Option<Uuid> {
+    let hits = || {
+        graph
+            .nodes()
+            .iter()
+            .rev()
+            .filter(move |n| x >= n.x && x <= n.x + NODE_W && y >= n.y && y <= n.y + NODE_H)
+    };
+    hits()
+        .find(|n| selected.contains(&n.id))
+        .or_else(|| hits().next())
         .map(|n| n.id)
 }
 
@@ -368,8 +374,13 @@ impl Scene {
         let font = window.text_style().font();
         let font_size = 14. * z;
         let line_height = font_size * 1.3;
-        for (i, &pos) in self.positions.iter().enumerate() {
-            let node_origin = view.to_screen(origin, pos);
+        // Selected nodes last, so a dragged node stays on top; `hit_test`
+        // uses the same order.
+        let count = self.positions.len();
+        let unselected = (0..count).filter(|&i| !self.selected[i]);
+        let selected = (0..count).filter(|&i| self.selected[i]);
+        for i in unselected.chain(selected) {
+            let node_origin = view.to_screen(origin, self.positions[i]);
             let node_bounds = Bounds::new(node_origin, size(px(NODE_W * z), px(NODE_H * z)));
             let background = if self.hovered == Some(i) {
                 self.colors.node_hover
