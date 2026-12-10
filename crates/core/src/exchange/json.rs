@@ -217,6 +217,8 @@ pub fn import(text: &str) -> Result<MapGraph, ImportError> {
                     updated: k.updated,
                 })
                 .collect(),
+            // Not in the file format yet (a later commit adds it).
+            reference_locked: false,
             x: c.x,
             y: c.y,
             created: c.created,

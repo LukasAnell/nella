@@ -220,6 +220,8 @@ impl Store {
                     notes: row.get(3)?,
                     reference: row.get(4)?,
                     key_points: Vec::new(),
+                    // Not stored yet (the next commit adds the column).
+                    reference_locked: false,
                     x: row.get(5)?,
                     y: row.get(6)?,
                     created: row.get(7)?,

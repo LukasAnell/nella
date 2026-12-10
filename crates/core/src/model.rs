@@ -42,6 +42,9 @@ pub struct Node {
     pub reference: String,
     /// The reference as a checklist, in order.
     pub key_points: Vec<KeyPoint>,
+    /// A locked reference: `History` refuses to change the reference and key
+    /// points, so neither a hand edit nor Generate can overwrite them.
+    pub reference_locked: bool,
     /// Top-left corner in graph space.
     pub x: f32,
     pub y: f32,
@@ -208,8 +211,8 @@ impl MapGraph {
         self.map.updated = now_millis();
     }
 
-    /// Adds a node with empty notes and reference, and no key points, and
-    /// returns its ID.
+    /// Adds a node with empty notes and reference, no key points and an
+    /// unlocked reference, and returns its ID.
     pub fn add_node(&mut self, title: impl Into<String>, x: f32, y: f32) -> Uuid {
         let now = now_millis();
         let id = Uuid::now_v7();
@@ -220,6 +223,7 @@ impl MapGraph {
             notes: String::new(),
             reference: String::new(),
             key_points: Vec::new(),
+            reference_locked: false,
             x,
             y,
             created: now,
@@ -242,6 +246,13 @@ impl MapGraph {
     /// Returns `false` if the map has no such node.
     pub fn set_reference(&mut self, id: Uuid, reference: impl Into<String>) -> bool {
         self.edit_node(id, |n| n.reference = reference.into())
+    }
+
+    /// Locks or unlocks the node's reference. This only sets the flag; the
+    /// refusal to edit a locked reference is in `History`. Returns `false` if
+    /// the map has no such node.
+    pub fn set_reference_locked(&mut self, id: Uuid, locked: bool) -> bool {
+        self.edit_node(id, |n| n.reference_locked = locked)
     }
 
     /// Appends a key point to the node's checklist and returns its ID, or
@@ -963,6 +974,23 @@ mod tests {
         let node = g.node(ids[0]).unwrap();
         assert_eq!(node.reference, "");
         assert!(node.key_points.is_empty());
+        assert!(!node.reference_locked);
+    }
+
+    #[test]
+    fn the_reference_lock_is_set_and_copied_by_duplicate() {
+        let (mut g, ids) = map_with(&["Vectors", "Matrices"]);
+        assert!(g.set_reference_locked(ids[0], true));
+        assert!(g.node(ids[0]).unwrap().reference_locked);
+        assert!(!g.node(ids[1]).unwrap().reference_locked);
+
+        let copy = g.duplicate("Copy");
+        assert!(copy.nodes()[0].reference_locked);
+        assert!(!copy.nodes()[1].reference_locked);
+
+        assert!(g.set_reference_locked(ids[0], false));
+        assert!(!g.node(ids[0]).unwrap().reference_locked);
+        assert!(!g.set_reference_locked(Uuid::now_v7(), true));
     }
 
     #[test]

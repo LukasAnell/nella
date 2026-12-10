@@ -49,6 +49,12 @@ enum Edit {
         old: String,
         new: String,
     },
+    /// The reference was locked (`new`) or unlocked.
+    SetReferenceLocked {
+        id: Uuid,
+        old: bool,
+        new: bool,
+    },
     /// A new key point, at `index` in the node's list.
     AddKeyPoint {
         node: Uuid,
@@ -221,16 +227,35 @@ impl History {
         true
     }
 
-    /// Returns `false` if the map has no such node.
+    /// Locks or unlocks the node's reference as one step (it ends any typing
+    /// run). Returns `false` if the map has no such node.
+    pub fn set_reference_locked(&mut self, graph: &mut MapGraph, id: Uuid, locked: bool) -> bool {
+        let Some(old) = graph.node(id).map(|n| n.reference_locked) else {
+            return false;
+        };
+        if old != locked {
+            graph.set_reference_locked(id, locked);
+            self.record(Edit::SetReferenceLocked {
+                id,
+                old,
+                new: locked,
+            });
+        }
+        true
+    }
+
+    /// Returns `false` if the map has no such node, or its reference is
+    /// locked.
     pub fn set_reference(
         &mut self,
         graph: &mut MapGraph,
         id: Uuid,
         reference: impl Into<String>,
     ) -> bool {
-        let Some(old) = graph.node(id).map(|n| n.reference.clone()) else {
+        let Some(node) = graph.node(id).filter(|n| !n.reference_locked) else {
             return false;
         };
+        let old = node.reference.clone();
         let new = reference.into();
         if old != new {
             graph.set_reference(id, new.clone());
@@ -240,15 +265,18 @@ impl History {
     }
 
     /// Appends a key point as one step and returns its ID, or `None` if the
-    /// map has no such node. Setting its text next, before any other edit or
-    /// [`seal`](Self::seal), joins that step, so undo removes the written
-    /// key point at once.
+    /// map has no such node or its reference is locked. Setting its text
+    /// next, before any other edit or [`seal`](Self::seal), joins that step,
+    /// so undo removes the written key point at once.
     pub fn add_key_point(
         &mut self,
         graph: &mut MapGraph,
         node: Uuid,
         text: impl Into<String>,
     ) -> Option<Uuid> {
+        if graph.node(node)?.reference_locked {
+            return None;
+        }
         let id = graph.add_key_point(node, text)?;
         let points = &graph.node(node)?.key_points;
         let index = points.len() - 1;
@@ -257,8 +285,8 @@ impl History {
         Some(id)
     }
 
-    /// Returns `false` if the map has no such node, or the node no such key
-    /// point.
+    /// Returns `false` if the map has no such node, the node no such key
+    /// point, or the node's reference is locked.
     pub fn set_key_point(
         &mut self,
         graph: &mut MapGraph,
@@ -268,6 +296,7 @@ impl History {
     ) -> bool {
         let Some(old) = graph
             .node(node)
+            .filter(|n| !n.reference_locked)
             .and_then(|n| n.key_points.iter().find(|k| k.id == point))
             .map(|k| k.text.clone())
         else {
@@ -286,9 +315,12 @@ impl History {
         true
     }
 
-    /// Returns `false` if the map has no such node, or the node no such key
-    /// point.
+    /// Returns `false` if the map has no such node, the node no such key
+    /// point, or the node's reference is locked.
     pub fn remove_key_point(&mut self, graph: &mut MapGraph, node: Uuid, point: Uuid) -> bool {
+        if graph.node(node).is_none_or(|n| n.reference_locked) {
+            return false;
+        }
         let Some((index, point)) = graph.take_key_point(node, point) else {
             return false;
         };
@@ -562,6 +594,10 @@ fn apply(graph: &mut MapGraph, edit: &Edit, forward: bool) -> Result<(), UndoErr
         Edit::RenameNode { id, old, new } => found(graph.rename_node(*id, pick(old, new)), *id),
         Edit::SetNotes { id, old, new } => found(graph.set_notes(*id, pick(old, new)), *id),
         Edit::SetReference { id, old, new } => found(graph.set_reference(*id, pick(old, new)), *id),
+        Edit::SetReferenceLocked { id, old, new } => found(
+            graph.set_reference_locked(*id, if forward { *new } else { *old }),
+            *id,
+        ),
         Edit::SetKeyPoint {
             node,
             point,
@@ -702,6 +738,18 @@ mod tests {
         round_trip("set reference", |h, g, ids| {
             assert!(h.set_reference(g, ids[0], "A reference"));
         });
+        round_trip("lock reference", |h, g, ids| {
+            assert!(h.set_reference_locked(g, ids[0], true));
+        });
+        round_trip_after(
+            "unlock reference",
+            |g, ids| {
+                g.set_reference_locked(ids[0], true);
+            },
+            |h, g, ids| {
+                assert!(h.set_reference_locked(g, ids[0], false));
+            },
+        );
         round_trip("add key point", |h, g, ids| {
             h.add_key_point(g, ids[0], "One").unwrap();
         });
@@ -873,6 +921,72 @@ mod tests {
         assert_eq!(g.node(ids[0]).map(|n| (n.x, n.y)), Some((1., 1.)));
         h.redo(&mut g).unwrap();
         assert_eq!(g.node(ids[0]).unwrap().key_points[0].text, "Closed under +");
+    }
+
+    #[test]
+    fn a_locked_reference_refuses_reference_and_key_point_edits() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.set_reference(&mut g, ids[0], "Grid");
+        let k = h.add_key_point(&mut g, ids[0], "Rows").unwrap();
+        h.seal();
+        assert!(h.set_reference_locked(&mut g, ids[0], true));
+        let locked = g.clone();
+
+        assert!(!h.set_reference(&mut g, ids[0], "Other"));
+        assert_eq!(h.add_key_point(&mut g, ids[0], "New"), None);
+        assert!(!h.set_key_point(&mut g, ids[0], k, "Other"));
+        assert!(!h.remove_key_point(&mut g, ids[0], k));
+        assert_eq!(g, locked);
+
+        // Other concepts, and other edits of this one, are not affected.
+        assert!(h.set_reference(&mut g, ids[1], "Elsewhere"));
+        assert!(h.rename_node(&mut g, ids[0], "Renamed"));
+        assert!(h.move_node(&mut g, ids[0], 5., 5.));
+
+        // Unlocking allows edits again.
+        assert!(h.set_reference_locked(&mut g, ids[0], false));
+        assert!(h.set_reference(&mut g, ids[0], "Other"));
+        assert!(h.remove_key_point(&mut g, ids[0], k));
+    }
+
+    #[test]
+    fn undo_reaches_the_lock_before_the_edits_it_protects() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.set_reference(&mut g, ids[0], "Grid");
+        h.set_reference_locked(&mut g, ids[0], true);
+        // Undo steps back over the lock first, then over the text.
+        assert_eq!(h.undo(&mut g), Ok(true));
+        assert!(!g.node(ids[0]).unwrap().reference_locked);
+        assert_eq!(g.node(ids[0]).unwrap().reference, "Grid");
+        assert_eq!(h.undo(&mut g), Ok(true));
+        assert_eq!(g.node(ids[0]).unwrap().reference, "");
+        // And forward again.
+        assert_eq!(h.redo(&mut g), Ok(true));
+        assert_eq!(h.redo(&mut g), Ok(true));
+        let node = g.node(ids[0]).unwrap();
+        assert_eq!(
+            (node.reference.as_str(), node.reference_locked),
+            ("Grid", true)
+        );
+    }
+
+    #[test]
+    fn locking_ends_the_typing_run_and_a_repeat_records_nothing() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.set_reference(&mut g, ids[0], "A");
+        h.set_reference_locked(&mut g, ids[0], true);
+        // Already locked: no new step.
+        assert!(h.set_reference_locked(&mut g, ids[0], true));
+        h.set_reference_locked(&mut g, ids[0], false);
+        // Typing after unlocking is a new step, not joined to the old text.
+        h.set_reference(&mut g, ids[0], "AB");
+        h.undo(&mut g).unwrap();
+        assert_eq!(g.node(ids[0]).unwrap().reference, "A");
+        // Missing node.
+        assert!(!h.set_reference_locked(&mut g, Uuid::now_v7(), true));
     }
 
     #[test]
