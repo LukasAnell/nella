@@ -24,6 +24,8 @@ use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, S
 
 mod files;
 
+use files::ExportFormat;
+
 /// Title of a concept that has just been added.
 const NEW_CONCEPT: &str = "New concept";
 
@@ -1184,14 +1186,16 @@ impl Editor {
                     )
                     .child(Button::new("export").ghost().label("Export").dropdown_menu(
                         move |menu, _, _| {
-                            let editor = export_editor.clone();
-                            menu.item(PopupMenuItem::new("JSON (lossless backup)…").on_click(
-                                move |_, window, cx| {
+                            let item = |label: &'static str, format: ExportFormat| {
+                                let editor = export_editor.clone();
+                                PopupMenuItem::new(label).on_click(move |_, window, cx| {
                                     editor
-                                        .update(cx, |this, cx| this.export_open(window, cx))
+                                        .update(cx, |this, cx| this.export_open(format, window, cx))
                                         .ok();
-                                },
-                            ))
+                                })
+                            };
+                            menu.item(item("JSON (lossless backup)…", ExportFormat::Json))
+                                .item(item("CSV (title, requires, notes)…", ExportFormat::Csv))
                         },
                     )),
             )

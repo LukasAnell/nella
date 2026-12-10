@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
-use nella_core::exchange::json;
+use nella_core::exchange::{csv, json};
 use nella_core::model::MapGraph;
 
 use super::{Editor, OpenMap, report};
@@ -84,15 +84,31 @@ impl Editor {
         cx.notify();
     }
 
-    /// Asks where to save the open map as a nella JSON file, then writes it.
-    /// The file holds the map as it was when the dialog opened.
-    pub(super) fn export_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks where to save the open map in `format`, then writes it. The file
+    /// holds the map as it was when the dialog opened. A map CSV can't hold
+    /// (see `csv::ExportError`) is reported before the dialog opens.
+    pub(super) fn export_open(
+        &mut self,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_rename(window, cx);
         let Some(open) = &self.open else {
             return;
         };
-        let text = json::export(&open.graph);
-        let name = format!("{}.json", file_stem(&open.graph.map().name));
+        let (text, extension) = match format {
+            ExportFormat::Json => (Ok(json::export(&open.graph)), "json"),
+            ExportFormat::Csv => (csv::export(&open.graph), "csv"),
+        };
+        let text = match text {
+            Ok(text) => text,
+            Err(e) => {
+                report(window, cx, format!("Couldn't export as CSV: {e}."));
+                return;
+            }
+        };
+        let name = format!("{}.{extension}", file_stem(&open.graph.map().name));
         let dir = dirs::document_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -122,15 +138,30 @@ impl Editor {
     }
 }
 
-/// A file's text as a map, read by the file's extension.
+/// The formats of the graph header's "Export" menu.
+#[derive(Clone, Copy)]
+pub(super) enum ExportFormat {
+    /// nella's own, lossless.
+    Json,
+    /// `title,requires,notes`, for spreadsheets.
+    Csv,
+}
+
+/// A file's text as a map, read by the file's extension. JSON keeps the
+/// map's name; other formats name it after the file.
 fn read_map(path: &Path, text: &str) -> Result<MapGraph, String> {
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_lowercase);
+    let name = path.file_stem().map_or_else(
+        || "Imported map".to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    );
     match extension.as_deref() {
         Some("json") => json::import(text).map_err(|e| e.to_string()),
-        _ => Err("nella can import .json files".to_string()),
+        Some("csv") => csv::import(text, name).map_err(|e| e.to_string()),
+        _ => Err("nella can import .json and .csv files".to_string()),
     }
 }
 
