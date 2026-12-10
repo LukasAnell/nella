@@ -179,6 +179,12 @@ struct OpenMap {
     /// current links on every frame, so editing a link updates the map at
     /// once.
     passed: HashSet<Uuid>,
+    /// Prerequisite → the dependents whose failed review pulled it in
+    /// (`skill_tree::pulled_in`), filled with `cards`. It depends on the
+    /// links as well as the reviews, so `links` remembers the links it was
+    /// worked out for and `sync_cards` redoes it when they change.
+    pulled: HashMap<Uuid, Vec<Uuid>>,
+    links: Vec<(Uuid, Uuid)>,
 }
 
 impl OpenMap {
@@ -208,6 +214,8 @@ impl OpenMap {
             review: None,
             cards: None,
             passed: HashSet::new(),
+            pulled: HashMap::new(),
+            links: Vec::new(),
         }
     }
 

@@ -8,13 +8,22 @@
 //! A concept is *passed* if its newest review was not rated Again. A concept
 //! that can't be reviewed (no key points) is never a roadblock: it is left
 //! out when looking at someone's prerequisites.
+//!
+//! Failure propagation ([`pulled_in`]) is derived the same way: a failed
+//! review pulls a weak prerequisite back into the due list until that
+//! prerequisite has been reviewed again.
 
 use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
 use crate::model::{EdgeKind, MapGraph};
-use crate::review::{Rating, Review};
+use crate::review::{Mark, Rating, Review};
+use crate::schedule::{ScheduleError, Scheduler};
+
+/// A prerequisite whose estimated recall, at the time of a failed review of
+/// a dependent, was below this is pulled in.
+pub const WEAK_RECALL: f32 = 0.8;
 
 /// Where a concept stands in the skill tree. The lock is soft: a locked
 /// concept can still be reviewed, after a warning.
@@ -107,10 +116,84 @@ pub fn passed_concepts(reviews: &[Review]) -> HashSet<Uuid> {
         .collect()
 }
 
+/// Failure propagation. A concept whose newest review had a ✗ or ⚠ mark
+/// pulls in each *direct* prerequisite that
+///
+/// - has been reviewed, but not since that failed review, and
+/// - had an estimated recall below [`WEAK_RECALL`] when the review was
+///   saved.
+///
+/// The result maps each pulled-in prerequisite to the dependents whose
+/// failure pulled it in, in link order. A prerequisite stays pulled in until
+/// it is reviewed again; if that review fails too, the same rule pulls in its
+/// own prerequisites, one level at a time. A Hard review (only ~ marks) never
+/// propagates. Prerequisites that were never reviewed are not listed: they
+/// are already "not reviewed yet". The key-point → prerequisite tag from the
+/// design is not built, so every miss uses this fallback.
+pub fn pulled_in(
+    graph: &MapGraph,
+    reviews: &[Review],
+    scheduler: &Scheduler,
+) -> Result<HashMap<Uuid, Vec<Uuid>>, ScheduleError> {
+    let mut by_node: HashMap<Uuid, Vec<&Review>> = HashMap::new();
+    for review in reviews {
+        by_node.entry(review.node_id).or_default().push(review);
+    }
+    for own in by_node.values_mut() {
+        own.sort_by_key(|r| (r.finished, r.id));
+    }
+
+    let mut pulled: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for edge in graph.edges() {
+        if edge.kind != EdgeKind::Requires {
+            continue;
+        }
+        let (Some(failed), Some(own)) = (
+            by_node.get(&edge.to_node).and_then(|own| own.last()),
+            by_node.get(&edge.from_node),
+        ) else {
+            continue;
+        };
+        let missed = failed
+            .marks
+            .iter()
+            .any(|m| matches!(m.mark, Mark::Missed | Mark::Wrong));
+        let newest = own.last().expect("a node with reviews has a newest one");
+        if !missed || (newest.finished, newest.id) > (failed.finished, failed.id) {
+            continue;
+        }
+        let own: Vec<Review> = own.iter().map(|r| (*r).clone()).collect();
+        let Some(card) = scheduler.card(&own)? else {
+            continue;
+        };
+        if scheduler.recall(&card, failed.finished) < WEAK_RECALL {
+            pulled.entry(edge.from_node).or_default().push(edge.to_node);
+        }
+    }
+    Ok(pulled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Millis;
+    use crate::review::ReviewMark;
+
+    const DAY: Millis = 86_400_000;
+
+    /// A review with one mark per entry of `marks`.
+    fn marked(node_id: Uuid, finished: Millis, rating: Rating, marks: &[Mark]) -> Review {
+        let mut r = review(node_id, finished, rating);
+        r.marks = marks
+            .iter()
+            .map(|&mark| ReviewMark {
+                key_point_id: Uuid::now_v7(),
+                text: String::new(),
+                mark,
+            })
+            .collect();
+        r
+    }
 
     fn review(node_id: Uuid, finished: Millis, rating: Rating) -> Review {
         Review {
@@ -261,5 +344,109 @@ mod tests {
         let all = standings(&g, &[review(Uuid::now_v7(), 0, Rating::Good)]);
         assert_eq!(all.len(), 3);
         assert_eq!(state_of(&all, matrices), State::Locked);
+    }
+
+    fn pulled(g: &MapGraph, reviews: &[Review]) -> HashMap<Uuid, Vec<Uuid>> {
+        pulled_in(g, reviews, &Scheduler::new()).unwrap()
+    }
+
+    #[test]
+    fn a_failure_pulls_in_a_weak_prerequisite() {
+        let (g, vectors, matrices, _) = chain();
+        let reviews = [
+            review(vectors, 0, Rating::Good),
+            marked(
+                matrices,
+                30 * DAY,
+                Rating::Again,
+                &[Mark::Covered, Mark::Missed],
+            ),
+        ];
+        let all = pulled(&g, &reviews);
+        assert_eq!(all[&vectors], [matrices]);
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn a_well_remembered_prerequisite_is_not_pulled_in() {
+        let (g, vectors, matrices, _) = chain();
+        let reviews = [
+            review(vectors, 0, Rating::Good),
+            marked(matrices, DAY, Rating::Again, &[Mark::Wrong]),
+        ];
+        assert!(pulled(&g, &reviews).is_empty());
+    }
+
+    #[test]
+    fn a_hard_review_does_not_propagate() {
+        let (g, vectors, matrices, _) = chain();
+        let reviews = [
+            review(vectors, 0, Rating::Good),
+            marked(
+                matrices,
+                30 * DAY,
+                Rating::Hard,
+                &[Mark::Covered, Mark::Partial],
+            ),
+        ];
+        assert!(pulled(&g, &reviews).is_empty());
+    }
+
+    #[test]
+    fn reviewing_the_prerequisite_again_ends_the_pull() {
+        let (g, vectors, matrices, _) = chain();
+        let reviews = [
+            review(vectors, 0, Rating::Good),
+            marked(matrices, 30 * DAY, Rating::Again, &[Mark::Missed]),
+            review(vectors, 31 * DAY, Rating::Good),
+        ];
+        assert!(pulled(&g, &reviews).is_empty());
+    }
+
+    #[test]
+    fn only_the_newest_review_of_the_dependent_counts() {
+        let (g, vectors, matrices, _) = chain();
+        let reviews = [
+            review(vectors, 0, Rating::Good),
+            marked(matrices, 30 * DAY, Rating::Again, &[Mark::Missed]),
+            marked(matrices, 40 * DAY, Rating::Good, &[Mark::Covered]),
+        ];
+        assert!(pulled(&g, &reviews).is_empty());
+    }
+
+    #[test]
+    fn a_prerequisite_that_was_never_reviewed_is_not_listed() {
+        let (g, _, matrices, _) = chain();
+        let reviews = [marked(matrices, 30 * DAY, Rating::Again, &[Mark::Missed])];
+        assert!(pulled(&g, &reviews).is_empty());
+    }
+
+    #[test]
+    fn only_direct_prerequisites_are_pulled_in() {
+        let (g, vectors, matrices, eigen) = chain();
+        let reviews = [
+            review(vectors, 0, Rating::Good),
+            review(matrices, 0, Rating::Good),
+            marked(eigen, 30 * DAY, Rating::Again, &[Mark::Missed]),
+        ];
+        let all = pulled(&g, &reviews);
+        assert_eq!(all[&matrices], [eigen]);
+        assert!(!all.contains_key(&vectors));
+    }
+
+    #[test]
+    fn failing_the_pulled_in_prerequisite_goes_one_level_deeper() {
+        let (g, vectors, matrices, eigen) = chain();
+        let reviews = [
+            review(vectors, 0, Rating::Good),
+            review(matrices, 0, Rating::Good),
+            marked(eigen, 30 * DAY, Rating::Again, &[Mark::Missed]),
+            marked(matrices, 31 * DAY, Rating::Again, &[Mark::Missed]),
+        ];
+        let all = pulled(&g, &reviews);
+        // Matrices was reviewed after Eigenvalues, so its own pull has ended;
+        // its failure now pulls in Vectors.
+        assert!(!all.contains_key(&matrices));
+        assert_eq!(all[&vectors], [matrices]);
     }
 }

@@ -14,7 +14,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::{Millis, now_millis};
 use nella_core::schedule::{ConceptSchedule, Status, concepts};
-use nella_core::skill_tree::{State, passed_concepts};
+use nella_core::skill_tree::{State, passed_concepts, pulled_in};
 
 use super::{Editor, OpenMap, report};
 
@@ -35,13 +35,16 @@ pub(super) fn blockers(open: &OpenMap, node: Uuid) -> Option<String> {
     if standing.state == State::Open {
         return None;
     }
-    let titles: Vec<&str> = standing
-        .blocked_by
-        .iter()
+    Some(titles(open, &standing.blocked_by))
+}
+
+/// The titles of concepts `ids`, as "Vectors, Matrices".
+fn titles(open: &OpenMap, ids: &[Uuid]) -> String {
+    ids.iter()
         .filter_map(|id| open.graph.node(*id))
         .map(|n| n.title.as_str())
-        .collect();
-    Some(titles.join(", "))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The skill-tree line for the detail panel: why a concept is locked or at
@@ -80,7 +83,13 @@ impl Editor {
         let Some(open) = &self.open else {
             return;
         };
-        if open.cards.is_some() {
+        let links: Vec<(Uuid, Uuid)> = open
+            .graph
+            .edges()
+            .iter()
+            .map(|e| (e.from_node, e.to_node))
+            .collect();
+        if open.cards.is_some() && open.links == links {
             return;
         }
         let worked_out = self
@@ -89,24 +98,28 @@ impl Editor {
             .map_err(|e| e.to_string())
             .and_then(|reviews| {
                 let passed = passed_concepts(&reviews);
+                let pulled =
+                    pulled_in(&open.graph, &reviews, &self.scheduler).map_err(|e| e.to_string())?;
                 self.scheduler
                     .cards(&reviews)
-                    .map(|cards| (cards, passed))
+                    .map(|cards| (cards, passed, pulled))
                     .map_err(|e| e.to_string())
             });
         // On a failure the cache is still filled (empty), so the error is
         // shown once, not on every frame.
-        let (cards, passed) = worked_out.unwrap_or_else(|e| {
+        let (cards, passed, pulled) = worked_out.unwrap_or_else(|e| {
             report(
                 window,
                 cx,
                 format!("Couldn't work out the review schedule: {e}"),
             );
-            (HashMap::new(), HashSet::new())
+            (HashMap::new(), HashSet::new(), HashMap::new())
         });
         if let Some(open) = &mut self.open {
             open.cards = Some(cards);
             open.passed = passed;
+            open.pulled = pulled;
+            open.links = links;
         }
     }
 
@@ -115,9 +128,13 @@ impl Editor {
     pub(super) fn due_button(&self, open: &OpenMap, cx: &mut Context<Self>) -> Button {
         let now = now_millis();
         let schedule = schedule_of(open);
+        // Due on their own, or pulled in by a failed review of a dependent.
         let due = schedule
             .iter()
-            .filter(|c| c.status(now) == Status::Due)
+            .filter(|c| {
+                c.status(now) == Status::Due
+                    || (c.status(now) == Status::Waiting && open.pulled.contains_key(&c.node_id))
+            })
             .count();
         Button::new("due")
             .ghost()
@@ -133,6 +150,12 @@ impl Editor {
         let mut lines = self.review_note(open, node)?;
         if let Some(line) = lock_note(open, node) {
             lines.push(line);
+        }
+        if let Some(dependents) = open.pulled.get(&node) {
+            lines.push(format!(
+                "Pulled in: a failed review of {} may trace back to this concept.",
+                titles(open, dependents)
+            ));
         }
         Some(lines)
     }
@@ -175,6 +198,7 @@ impl Editor {
         let now = now_millis();
         let mut due: Vec<(Uuid, String, Millis)> = Vec::new();
         let mut new: Vec<(Uuid, String)> = Vec::new();
+        let mut pulled: Vec<(Uuid, String, String)> = Vec::new();
         for concept in schedule_of(open) {
             let title = open
                 .graph
@@ -184,6 +208,12 @@ impl Editor {
             match (concept.status(now), concept.card) {
                 (Status::Due, Some(card)) => due.push((concept.node_id, title, now - card.due)),
                 (Status::New, _) => new.push((concept.node_id, title)),
+                (Status::Waiting, _) => {
+                    if let Some(dependents) = open.pulled.get(&concept.node_id) {
+                        let note = format!("after a failed review of {}", titles(open, dependents));
+                        pulled.push((concept.node_id, title, note));
+                    }
+                }
                 _ => {}
             }
         }
@@ -237,11 +267,18 @@ impl Editor {
                 };
                 list = list.child(row(i, *id, title, note));
             }
+            if !pulled.is_empty() {
+                list = list.child(heading("Pulled in by a failed review"));
+            }
+            for (i, (id, title, note)) in pulled.iter().enumerate() {
+                list = list.child(row(due.len() + i, *id, title, note.clone()));
+            }
             if !new.is_empty() {
                 list = list.child(heading("Not reviewed yet"));
             }
             for (i, (id, title)) in new.iter().enumerate() {
-                list = list.child(row(due.len() + i, *id, title, "never reviewed".to_string()));
+                let ix = due.len() + pulled.len() + i;
+                list = list.child(row(ix, *id, title, "never reviewed".to_string()));
             }
 
             dialog
