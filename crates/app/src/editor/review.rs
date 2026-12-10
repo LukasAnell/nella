@@ -14,10 +14,11 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::*;
+use nella_core::Uuid;
 use nella_core::model::{Millis, Node, now_millis};
 use nella_core::review::{Mark, Rating, Review, suggest_rating};
 
-use super::{Editor, report};
+use super::{Editor, Selection, report};
 
 /// A review in progress. Dropped with the map when another one is opened.
 pub(super) struct Reviewing {
@@ -88,20 +89,30 @@ const RATINGS: [Rating; 4] = [Rating::Again, Rating::Hard, Rating::Good, Rating:
 const COLUMN_WIDTH: f32 = 720.;
 
 impl Editor {
-    /// The panel's "Review" button: starts a review of the selected concept.
+    /// The panel's "Review" button: starts a review of the concept in the
+    /// panel.
     pub(super) fn start_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node) = self
+            .open
+            .as_ref()
+            .and_then(|o| o.detail.as_ref())
+            .map(|d| d.node)
+        else {
+            return;
+        };
+        self.begin_review(node, window, cx);
+    }
+
+    /// Starts a review of concept `id` and selects it, so the graph comes
+    /// back with it selected.
+    pub(super) fn begin_review(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
         };
         if open.review.is_some() {
             return;
         }
-        let Some(node) = open
-            .detail
-            .as_ref()
-            .and_then(|d| open.graph.node(d.node))
-            .cloned()
-        else {
+        let Some(node) = open.graph.node(id).cloned() else {
             return;
         };
         if node.key_points.is_empty() {
@@ -118,6 +129,7 @@ impl Editor {
                 .placeholder("Explain it from memory…")
         });
         answer.update(cx, |state, cx| state.focus(window, cx));
+        open.selected = Selection::node(id);
         open.review = Some(Reviewing {
             marks: vec![None; node.key_points.len()],
             node,
@@ -233,6 +245,10 @@ impl Editor {
         if let Err(e) = self.store.add_review(&record) {
             report(window, cx, format!("Couldn't save the review: {e}"));
             return;
+        }
+        // The new review changes the schedule; `sync_cards` recomputes it.
+        if let Some(open) = &mut self.open {
+            open.cards = None;
         }
         self.close_review(window, cx);
         report(

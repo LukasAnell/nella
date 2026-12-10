@@ -1,0 +1,218 @@
+//! What is due: the "Due (n)" button in the map header, the list it opens,
+//! and the schedule note in the detail panel. The scheduling itself is
+//! `nella_core::schedule`; this module only keeps its result for the open
+//! map (`OpenMap::cards`) and shows it.
+
+use std::collections::HashMap;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::*;
+use nella_core::Uuid;
+use nella_core::model::{Millis, now_millis};
+use nella_core::schedule::{ConceptSchedule, Status, concepts};
+
+use super::{Editor, OpenMap, report};
+
+/// The reviewable concepts of the open map with where each stands. Cards are
+/// taken from the cache; until it is filled every concept shows as new.
+fn schedule_of(open: &OpenMap) -> Vec<ConceptSchedule> {
+    match &open.cards {
+        Some(cards) => concepts(&open.graph, cards),
+        None => concepts(&open.graph, &HashMap::new()),
+    }
+}
+
+/// A length of time for people: "5 min", "3 h", "4 days".
+fn span(millis: Millis) -> String {
+    let minutes = millis / 60_000;
+    if minutes < 1 {
+        "under a minute".to_string()
+    } else if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes < 48 * 60 {
+        format!("{} h", minutes / 60)
+    } else {
+        format!("{} days", minutes / (24 * 60))
+    }
+}
+
+impl Editor {
+    /// Fills `OpenMap::cards` if it is empty: the schedule of every reviewed
+    /// concept, worked out from the saved reviews. Called on every render,
+    /// like `sync_detail`; saving a review empties the cache, and so does
+    /// opening another map (a new `OpenMap`).
+    pub(super) fn sync_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        if open.cards.is_some() {
+            return;
+        }
+        let worked_out = self
+            .store
+            .reviews_for_map(open.graph.map().id)
+            .map_err(|e| e.to_string())
+            .and_then(|reviews| self.scheduler.cards(&reviews).map_err(|e| e.to_string()));
+        // On a failure the cache is still filled (empty), so the error is
+        // shown once, not on every frame.
+        let cards = worked_out.unwrap_or_else(|e| {
+            report(
+                window,
+                cx,
+                format!("Couldn't work out the review schedule: {e}"),
+            );
+            HashMap::new()
+        });
+        if let Some(open) = &mut self.open {
+            open.cards = Some(cards);
+        }
+    }
+
+    /// The map header's "Due (n)" button: how many concepts are due, and a
+    /// click opens the list.
+    pub(super) fn due_button(&self, open: &OpenMap, cx: &mut Context<Self>) -> Button {
+        let now = now_millis();
+        let schedule = schedule_of(open);
+        let due = schedule
+            .iter()
+            .filter(|c| c.status(now) == Status::Due)
+            .count();
+        Button::new("due")
+            .ghost()
+            .label(format!("Due ({due})"))
+            .tooltip("Concepts due for review, and ones not reviewed yet")
+            .disabled(schedule.is_empty())
+            .on_click(cx.listener(|this, _, window, cx| this.due_dialog(window, cx)))
+    }
+
+    /// The schedule of one concept as lines for the detail panel; `None`
+    /// while the cache is being filled.
+    pub(super) fn schedule_note(&self, open: &OpenMap, node: Uuid) -> Option<Vec<String>> {
+        let cards = open.cards.as_ref()?;
+        let Some(card) = cards.get(&node) else {
+            return Some(vec!["Not reviewed yet.".to_string()]);
+        };
+        let now = now_millis();
+        let times = if card.reviews == 1 {
+            "once".to_string()
+        } else {
+            format!("{} times", card.reviews)
+        };
+        let when = if now >= card.due {
+            format!("Due now (since {} ago)", span(now - card.due))
+        } else {
+            format!("Due in {}", span(card.due - now))
+        };
+        Some(vec![
+            format!(
+                "Reviewed {times}, last {} ago.",
+                span(now - card.last_review)
+            ),
+            format!(
+                "{when} · recall about {:.0}%",
+                self.scheduler.recall(card, now) * 100.
+            ),
+        ])
+    }
+
+    /// The list of concepts that are due (most overdue first) and ones never
+    /// reviewed, each with a button that starts its review.
+    fn due_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let now = now_millis();
+        let mut due: Vec<(Uuid, String, Millis)> = Vec::new();
+        let mut new: Vec<(Uuid, String)> = Vec::new();
+        for concept in schedule_of(open) {
+            let title = open
+                .graph
+                .node(concept.node_id)
+                .map(|n| n.title.clone())
+                .unwrap_or_default();
+            match (concept.status(now), concept.card) {
+                (Status::Due, Some(card)) => due.push((concept.node_id, title, now - card.due)),
+                (Status::New, _) => new.push((concept.node_id, title)),
+                _ => {}
+            }
+        }
+        due.sort_by_key(|&(_, _, overdue)| std::cmp::Reverse(overdue));
+
+        let editor = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let muted = cx.theme().muted_foreground;
+            let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
+            let row = |ix: usize, id: Uuid, title: &str, note: String| {
+                let editor = editor.clone();
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .child(SharedString::from(title.to_string()))
+                            .child(div().text_sm().text_color(muted).child(note)),
+                    )
+                    .child(
+                        Button::new(("start-review", ix))
+                            .small()
+                            .primary()
+                            .label("Review")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                // After the dialog has gone, so the answer
+                                // field keeps the focus it asks for.
+                                let editor = editor.clone();
+                                window.defer(cx, move |window, cx| {
+                                    editor
+                                        .update(cx, |this, cx| this.begin_review(id, window, cx))
+                                        .ok();
+                                });
+                            }),
+                    )
+            };
+
+            let mut list = v_flex().gap_2();
+            list = list.child(heading("Due"));
+            if due.is_empty() {
+                list = list.child(div().child("Nothing is due."));
+            }
+            for (i, (id, title, overdue)) in due.iter().enumerate() {
+                let note = if *overdue < 60_000 {
+                    "due now".to_string()
+                } else {
+                    format!("due {} ago", span(*overdue))
+                };
+                list = list.child(row(i, *id, title, note));
+            }
+            if !new.is_empty() {
+                list = list.child(heading("Not reviewed yet"));
+            }
+            for (i, (id, title)) in new.iter().enumerate() {
+                list = list.child(row(due.len() + i, *id, title, "never reviewed".to_string()));
+            }
+
+            dialog
+                .title("Reviews")
+                .child(
+                    div()
+                        .id("due-list")
+                        .max_h(px(360.))
+                        .overflow_y_scroll()
+                        .child(list),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("close-due")
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+}

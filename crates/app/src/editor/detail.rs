@@ -242,6 +242,8 @@ impl Editor {
         // A locked reference can be selected and copied, not changed.
         let locked = node.reference_locked;
         let frozen = generating || locked;
+        // When it is due and how well it is remembered.
+        let schedule = self.schedule_note(open, detail.node);
 
         let points = detail.points.iter().enumerate().map(|(i, p)| {
             let id = p.id;
@@ -306,6 +308,12 @@ impl Editor {
                                 ),
                         ),
                 )
+                .children(schedule.into_iter().flatten().map(|line| {
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(SharedString::from(line))
+                }))
                 .child(
                     h_flex()
                         .justify_between()

@@ -140,15 +140,10 @@ impl Scheduler {
             .current_retrievability(card.memory, days_between(card.last_review, now))
     }
 
-    /// Every concept of `graph` that has key points (the only ones that can
-    /// be reviewed), in map order, with its card. `reviews` may hold the
-    /// reviews of the whole map, in any order; ones for concepts no longer
-    /// in the map are ignored.
-    pub fn for_map(
-        &self,
-        graph: &MapGraph,
-        reviews: &[Review],
-    ) -> Result<Vec<ConceptSchedule>, ScheduleError> {
+    /// The card of every concept that has reviews, by concept ID, from the
+    /// reviews of a whole map in any order. Includes concepts that have
+    /// since been deleted; [`concepts`] leaves them out.
+    pub fn cards(&self, reviews: &[Review]) -> Result<HashMap<Uuid, Card>, ScheduleError> {
         let mut by_node: HashMap<Uuid, Vec<Review>> = HashMap::new();
         for review in reviews {
             by_node
@@ -156,22 +151,37 @@ impl Scheduler {
                 .or_default()
                 .push(review.clone());
         }
-        graph
-            .nodes()
-            .iter()
-            .filter(|n| !n.key_points.is_empty())
-            .map(|node| {
-                let card = match by_node.get(&node.id) {
-                    Some(own) => self.card(own)?,
-                    None => None,
-                };
-                Ok(ConceptSchedule {
-                    node_id: node.id,
-                    card,
-                })
-            })
-            .collect()
+        let mut cards = HashMap::new();
+        for (node_id, own) in by_node {
+            if let Some(card) = self.card(&own)? {
+                cards.insert(node_id, card);
+            }
+        }
+        Ok(cards)
     }
+
+    /// [`cards`](Self::cards) and [`concepts`] in one step.
+    pub fn for_map(
+        &self,
+        graph: &MapGraph,
+        reviews: &[Review],
+    ) -> Result<Vec<ConceptSchedule>, ScheduleError> {
+        Ok(concepts(graph, &self.cards(reviews)?))
+    }
+}
+
+/// Every concept of `graph` that has key points (the only ones that can be
+/// reviewed), in map order, with its card from `cards`.
+pub fn concepts(graph: &MapGraph, cards: &HashMap<Uuid, Card>) -> Vec<ConceptSchedule> {
+    graph
+        .nodes()
+        .iter()
+        .filter(|n| !n.key_points.is_empty())
+        .map(|n| ConceptSchedule {
+            node_id: n.id,
+            card: cards.get(&n.id).copied(),
+        })
+        .collect()
 }
 
 /// Days from `from` to `to`, never negative.

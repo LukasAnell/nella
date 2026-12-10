@@ -19,12 +19,14 @@ use nella_core::Uuid;
 use nella_core::history::History;
 use nella_core::layout::{self, LayoutError, Spacing};
 use nella_core::model::{Map, MapGraph};
+use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
 use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
 
 mod detail;
+mod due;
 mod files;
 mod generate;
 mod review;
@@ -165,6 +167,10 @@ struct OpenMap {
     /// The review screen, if one is open; it replaces the graph. Dropped
     /// with the map.
     review: Option<Reviewing>,
+    /// The schedule of each reviewed concept, worked out from the saved
+    /// reviews. `None` until `Editor::sync_cards` fills it; saving a review
+    /// empties it again.
+    cards: Option<HashMap<Uuid, Card>>,
 }
 
 impl OpenMap {
@@ -182,6 +188,7 @@ impl OpenMap {
             layout_task: None,
             generating: None,
             review: None,
+            cards: None,
         }
     }
 
@@ -269,6 +276,8 @@ pub struct Editor {
     settings: Settings,
     /// The settings file; `None` if the app couldn't find a folder for it.
     settings_path: Option<PathBuf>,
+    /// Works out when concepts are due from their reviews.
+    scheduler: Scheduler,
 }
 
 impl Editor {
@@ -302,6 +311,7 @@ impl Editor {
             canvas_focus: cx.focus_handle(),
             settings,
             settings_path,
+            scheduler: Scheduler::new(),
         };
         if editor.load_list(window, cx) {
             editor.open_recent(window, cx);
@@ -1215,6 +1225,7 @@ impl Editor {
                     )
                     .child(div().text_sm().text_color(muted).child(summary))
                     .child(div().flex_1())
+                    .child(self.due_button(open, cx))
                     .child(
                         Button::new("undo")
                             .ghost()
@@ -1356,6 +1367,7 @@ fn report(window: &mut Window, cx: &mut App, note: impl Into<Notification>) {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_detail(window, cx);
+        self.sync_cards(window, cx);
         let open_id = self.open.as_ref().map(|m| m.graph.map().id);
         let editor = cx.entity().downgrade();
         let items: Vec<SidebarMenuItem> = self
