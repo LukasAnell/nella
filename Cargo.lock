@@ -4413,6 +4413,7 @@ dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
  "image",
+ "nella-ai",
  "nella-core",
  "ratex-layout",
  "ratex-parser",

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use nella_core::Uuid;
 
@@ -20,7 +20,7 @@ const PANEL_WIDTH: f32 = 320.;
 /// concept is selected; kept while its key points change (see
 /// [`Editor::sync_detail`]).
 pub(super) struct Detail {
-    node: Uuid,
+    pub(super) node: Uuid,
     reference: Entity<TextareaState>,
     /// One field per key point, in the concept's order.
     points: Vec<PointField>,
@@ -211,18 +211,30 @@ impl Editor {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
+        // One request at a time; the fields of the concept being generated
+        // are read-only until its answer replaces them.
+        let busy = open.generating.is_some();
+        let generating = open
+            .generating
+            .as_ref()
+            .is_some_and(|g| g.node == detail.node);
 
         let points = detail.points.iter().enumerate().map(|(i, p)| {
             let id = p.id;
             h_flex()
                 .gap_1()
                 .items_start()
-                .child(div().flex_1().child(Textarea::new(&p.field)))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Textarea::new(&p.field).disabled(generating)),
+                )
                 .child(
                     Button::new(("remove-key-point", i))
                         .ghost()
                         .small()
                         .label("✕")
+                        .disabled(generating)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.remove_key_point(id, window, cx)
                         })),
@@ -246,17 +258,36 @@ impl Editor {
                         .child(SharedString::from(node.title.clone())),
                 )
                 .child(heading("Reference"))
-                .child(Textarea::new(&detail.reference))
+                .child(Textarea::new(&detail.reference).disabled(generating))
                 .child(heading("Key points"))
                 .children(points)
                 .children(detail.points.is_empty().then(|| heading("None yet.")))
                 .child(
-                    Button::new("add-key-point")
-                        .ghost()
-                        .small()
-                        .label("Add key point")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.add_key_point(window, cx)),
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("add-key-point")
+                                .ghost()
+                                .small()
+                                .label("Add key point")
+                                .disabled(generating)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_key_point(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("generate")
+                                .ghost()
+                                .small()
+                                .label(if generating {
+                                    "Generating…"
+                                } else {
+                                    "Generate"
+                                })
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.generate(window, cx)),
+                                ),
                         ),
                 ),
         )

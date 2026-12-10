@@ -24,9 +24,11 @@ use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, S
 
 mod detail;
 mod files;
+mod generate;
 
 use detail::Detail;
 use files::ExportFormat;
+use generate::Generating;
 
 /// Title of a concept that has just been added.
 const NEW_CONCEPT: &str = "New concept";
@@ -152,6 +154,9 @@ struct OpenMap {
     /// The auto-layout being computed, if any. Dropped (and so cancelled)
     /// with the map when another one is opened.
     layout_task: Option<Task<()>>,
+    /// The AI request in flight, if any (one at a time). Dropped with the
+    /// map, so an answer for a map that was closed is ignored.
+    generating: Option<Generating>,
 }
 
 impl OpenMap {
@@ -167,6 +172,7 @@ impl OpenMap {
             detail: None,
             menu_at: (0., 0.),
             layout_task: None,
+            generating: None,
         }
     }
 
