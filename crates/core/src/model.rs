@@ -292,6 +292,23 @@ impl MapGraph {
         })
     }
 
+    /// Moves a key point to place `to` in the node's list (the last place if
+    /// `to` is past the end). Returns where it was and where it is now, or
+    /// `None` if the map has no such node, or the node no such key point.
+    /// The node is marked as changed only if the point actually moved.
+    pub fn move_key_point(&mut self, node: Uuid, point: Uuid, to: usize) -> Option<(usize, usize)> {
+        let points = &self.node(node)?.key_points;
+        let from = points.iter().position(|k| k.id == point)?;
+        let to = to.min(points.len() - 1);
+        if from != to {
+            self.edit_node(node, |n| {
+                let moved = n.key_points.remove(from);
+                n.key_points.insert(to, moved);
+            });
+        }
+        Some((from, to))
+    }
+
     /// Removes a key point and returns it, or `None` if the map has no such
     /// node, or the node no such key point.
     pub fn remove_key_point(&mut self, node: Uuid, point: Uuid) -> Option<KeyPoint> {

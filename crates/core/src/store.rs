@@ -934,6 +934,33 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_key_point_is_saved_in_its_new_place() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = sample_map();
+        store.save_map(&g).unwrap();
+
+        let m = g.nodes()[1].id;
+        let first = g.nodes()[1].key_points[0].id;
+        assert!(g.move_key_point(m, first, 1).is_some());
+        store.save_map(&g).unwrap();
+
+        let loaded = store.load_map(g.map().id).unwrap().unwrap();
+        let texts: Vec<&str> = loaded.nodes()[1]
+            .key_points
+            .iter()
+            .map(|k| k.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Columns are the images of the basis vectors",
+                "Rows × columns"
+            ]
+        );
+        assert_eq!(loaded, g);
+    }
+
+    #[test]
     fn deleting_a_node_or_a_map_deletes_its_key_points() {
         let mut store = Store::open_in_memory().unwrap();
         let mut g = sample_map();

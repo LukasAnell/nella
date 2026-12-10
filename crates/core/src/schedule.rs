@@ -77,9 +77,15 @@ impl ConceptSchedule {
     }
 }
 
-/// Works out cards from reviews. Holds the FSRS model (default parameters).
+/// The lowest and highest retention a [`Scheduler`] is built with.
+pub const MIN_RETENTION: f32 = 0.70;
+pub const MAX_RETENTION: f32 = 0.97;
+
+/// Works out cards from reviews. Holds the FSRS model (default parameters)
+/// and the retention to schedule for.
 pub struct Scheduler {
     fsrs: FSRS,
+    retention: f32,
 }
 
 impl Default for Scheduler {
@@ -89,9 +95,19 @@ impl Default for Scheduler {
 }
 
 impl Scheduler {
+    /// Schedules for `DESIRED_RETENTION`.
     pub fn new() -> Self {
+        Self::with_retention(DESIRED_RETENTION)
+    }
+
+    /// Schedules for a `retention` between 0 and 1 (the chance of
+    /// remembering a concept when it comes due), cut to
+    /// `MIN_RETENTION..=MAX_RETENTION`. Changing it only changes the cards
+    /// worked out from now on; reviews are not touched.
+    pub fn with_retention(retention: f32) -> Self {
         Self {
             fsrs: FSRS::default(),
+            retention: retention.clamp(MIN_RETENTION, MAX_RETENTION),
         }
     }
 
@@ -109,7 +125,7 @@ impl Scheduler {
             let elapsed = previous.map_or(0., |p| days_between(p, review.finished));
             let next = self
                 .fsrs
-                .next_states_with_elapsed_days(memory, DESIRED_RETENTION, elapsed)
+                .next_states_with_elapsed_days(memory, self.retention, elapsed)
                 .map_err(|e| ScheduleError(e.to_string()))?;
             let item = match review.rating {
                 Rating::Again => next.again,
@@ -281,6 +297,27 @@ mod tests {
         assert!(scheduler.recall(&card, card.due + 10 * DAY) < at_due);
         // A time before the review is treated as the moment of the review.
         assert!(scheduler.recall(&card, -DAY) > 0.99);
+    }
+
+    #[test]
+    fn a_higher_retention_asks_for_earlier_reviews() {
+        let id = Uuid::now_v7();
+        let reviews = [review(id, 0, Rating::Good)];
+        let interval = |retention: f32| {
+            let card = Scheduler::with_retention(retention)
+                .card(&reviews)
+                .unwrap()
+                .unwrap();
+            card.due - card.last_review
+        };
+        // Not strict between neighbours: the one-day minimum can level them.
+        assert!(interval(0.75) > interval(0.95));
+        assert!(interval(0.75) >= interval(0.9));
+        assert!(interval(0.9) >= interval(0.95));
+        // Out-of-range values are cut, not refused.
+        assert_eq!(interval(0.1), interval(MIN_RETENTION));
+        assert_eq!(interval(2.0), interval(MAX_RETENTION));
+        assert_eq!(Scheduler::new().retention, DESIRED_RETENTION);
     }
 
     #[test]

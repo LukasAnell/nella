@@ -184,6 +184,62 @@ impl Editor {
         cx.notify();
     }
 
+    /// Enter in the key point `point`: the cursor goes to the next point, or,
+    /// from the last one, to a new point. An empty last point doesn't start
+    /// another empty one.
+    fn next_key_point(
+        &mut self,
+        point: Uuid,
+        empty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self
+            .open
+            .as_ref()
+            .and_then(|o| o.detail.as_ref())
+            .and_then(|d| {
+                let at = d.points.iter().position(|p| p.id == point)?;
+                Some(d.points.get(at + 1).map(|p| p.field.clone()))
+            });
+        match next {
+            Some(Some(field)) => field.update(cx, |state, cx| state.focus(window, cx)),
+            Some(None) if !empty => self.add_key_point(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Moves a key point one place up (`up`) or down, as one undo step.
+    fn move_key_point(
+        &mut self,
+        point: Uuid,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(node) = open.detail.as_ref().map(|d| d.node) else {
+            return;
+        };
+        let Some(at) = open
+            .graph
+            .node(node)
+            .and_then(|n| n.key_points.iter().position(|k| k.id == point))
+        else {
+            return;
+        };
+        let to = if up { at.saturating_sub(1) } else { at + 1 };
+        if open
+            .history
+            .move_key_point(&mut open.graph, node, point, to)
+        {
+            self.save_open(window, cx);
+            cx.notify();
+        }
+    }
+
     fn remove_key_point(&mut self, point: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
@@ -250,6 +306,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|cards| cards.contains_key(&detail.node));
 
+        let last = detail.points.len().saturating_sub(1);
         let points = detail.points.iter().enumerate().map(|(i, p)| {
             let id = p.id;
             h_flex()
@@ -263,14 +320,42 @@ impl Editor {
                     ),
                 )
                 .child(
-                    Button::new(("remove-key-point", i))
-                        .ghost()
-                        .small()
-                        .label("✕")
-                        .disabled(frozen)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.remove_key_point(id, window, cx)
-                        })),
+                    v_flex()
+                        .child(
+                            h_flex()
+                                .child(
+                                    Button::new(("up-key-point", i))
+                                        .ghost()
+                                        .small()
+                                        .label("↑")
+                                        .tooltip("Move up")
+                                        .disabled(frozen || i == 0)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.move_key_point(id, true, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("down-key-point", i))
+                                        .ghost()
+                                        .small()
+                                        .label("↓")
+                                        .tooltip("Move down")
+                                        .disabled(frozen || i == last)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.move_key_point(id, false, window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            Button::new(("remove-key-point", i))
+                                .ghost()
+                                .small()
+                                .label("✕")
+                                .disabled(frozen)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_key_point(id, window, cx)
+                                })),
+                        ),
                 )
         });
 
@@ -380,14 +465,20 @@ impl Editor {
                                 .ghost()
                                 .small()
                                 .label(if generating {
-                                    "Generating…"
+                                    "Cancel generating"
                                 } else {
                                     "Generate"
                                 })
-                                .disabled(busy || locked)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.generate(window, cx)),
-                                ),
+                                // While this concept generates, the button
+                                // cancels (even if redo locked it meanwhile).
+                                .disabled(!generating && (busy || locked))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if generating {
+                                        this.cancel_generate(window, cx)
+                                    } else {
+                                        this.generate(window, cx)
+                                    }
+                                })),
                         ),
                 )
                 .children(
@@ -410,23 +501,37 @@ fn new_field(
 ) -> Entity<TextareaState> {
     let text = text.to_string();
     let field = cx.new(|cx| {
-        TextareaState::new(window, cx)
+        let state = TextareaState::new(window, cx)
             .auto_grow(rows.0, rows.1)
             .placeholder(placeholder)
-            .default_value(text)
+            .default_value(text);
+        // Enter in a key point goes on to the next one, or starts one after
+        // the last (Shift+Enter still breaks the line); in the reference it
+        // stays a line break.
+        if point.is_some() {
+            state.submit_on_enter(true)
+        } else {
+            state
+        }
     });
     cx.subscribe_in(
         &field,
         window,
-        move |this, field, event: &InputEvent, window, cx| {
-            if !matches!(event, InputEvent::Change) {
-                return;
+        move |this, field, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                let text = field.read(cx).value().to_string();
+                match point {
+                    None => this.edit_reference(node, text, window, cx),
+                    Some(point) => this.edit_key_point(node, point, text, window, cx),
+                }
             }
-            let text = field.read(cx).value().to_string();
-            match point {
-                None => this.edit_reference(node, text, window, cx),
-                Some(point) => this.edit_key_point(node, point, text, window, cx),
+            InputEvent::PressEnter { shift: false, .. } => {
+                if let Some(point) = point {
+                    let empty = field.read(cx).value().trim().is_empty();
+                    this.next_key_point(point, empty, window, cx);
+                }
             }
+            _ => {}
         },
     )
     .detach();

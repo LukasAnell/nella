@@ -13,7 +13,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::*;
-use nella_core::settings::MAX_TIMER_MINUTES;
+use nella_core::schedule::Scheduler;
+use nella_core::settings::{MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT};
 
 use super::{Editor, report};
 
@@ -24,6 +25,8 @@ struct Fields {
     model: Entity<InputState>,
     /// Minutes as typed; blank or 0 means no timer.
     timer: Entity<InputState>,
+    /// Retention in percent as typed; blank means the default (90).
+    retention: Entity<InputState>,
     /// The checkbox. The dialog is rebuilt on every frame, so the state is
     /// kept here, outside the builder.
     allow_paste: Rc<Cell<bool>>,
@@ -98,16 +101,44 @@ impl Editor {
                 }
             }
         };
+        let percent = fields.retention.read(cx).value();
+        let percent = percent.trim().trim_end_matches('%').trim();
+        let retention = if percent.is_empty() {
+            None
+        } else {
+            match percent.parse::<u32>() {
+                Ok(p) if (MIN_RETENTION_PERCENT..=MAX_RETENTION_PERCENT).contains(&p) => Some(p),
+                _ => {
+                    report(
+                        window,
+                        cx,
+                        format!(
+                            "The retention must be a whole number from {MIN_RETENTION_PERCENT} to \
+                             {MAX_RETENTION_PERCENT} (empty: 90)."
+                        ),
+                    );
+                    return false;
+                }
+            }
+        };
         let mut settings = self.settings.clone();
         let (key, model) = (fields.key.read(cx).value(), fields.model.read(cx).value());
         settings.set_gemini(&key, &model);
         settings.set_allow_paste(fields.allow_paste.get());
         settings.set_review_timer_minutes(timer);
+        settings.set_retention_percent(retention);
         if let Err(e) = settings.save(path) {
             report(window, cx, format!("Couldn't save the settings: {e}"));
             return false;
         }
         self.settings = settings;
+        // A new retention changes every due date: schedule again from the
+        // saved reviews (`sync_cards` does it on the next frame).
+        self.scheduler = Scheduler::with_retention(self.settings.desired_retention());
+        if let Some(open) = &mut self.open {
+            open.cards = None;
+        }
+        cx.notify();
         report(window, cx, Notification::success("Settings saved."));
         true
     }
@@ -142,14 +173,25 @@ impl Editor {
                         .unwrap_or_default(),
                 )
         });
+        let retention = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Percent, empty for 90")
+                .default_value(
+                    self.settings
+                        .retention_percent()
+                        .map(|p| p.to_string())
+                        .unwrap_or_default(),
+                )
+        });
         let fields = Fields {
             key,
             model,
             timer,
+            retention,
             allow_paste: Rc::new(Cell::new(self.settings.allow_paste())),
         };
         // Enter in any field does the same as the Save button.
-        for field in [&fields.key, &fields.model, &fields.timer] {
+        for field in [&fields.key, &fields.model, &fields.timer, &fields.retention] {
             let fields = fields.clone();
             cx.subscribe_in(
                 field,
@@ -225,6 +267,14 @@ impl Editor {
                         .child(note(format!(
                             "Counts down while you explain (up to {MAX_TIMER_MINUTES}). At zero \
                              it says time is up and nothing else happens."
+                        )))
+                        .child(div().child("Retention (percent)"))
+                        .child(Input::new(&fields.retention))
+                        .child(note(format!(
+                            "How likely you should still remember a concept when it comes due, \
+                             from {MIN_RETENTION_PERCENT} to {MAX_RETENTION_PERCENT}. Higher \
+                             means more frequent reviews. Changing it moves every due date; no \
+                             review is lost."
                         )))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Free tier"))
                         .child(note(

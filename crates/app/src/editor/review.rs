@@ -10,6 +10,7 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -19,6 +20,8 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::{Millis, Node, now_millis};
 use nella_core::review::{Mark, Rating, Review, suggest_rating};
+
+use crate::math;
 
 use super::{Editor, Selection, report};
 
@@ -480,13 +483,20 @@ impl Editor {
                 div().child(Textarea::new(&review.answer).readonly(true))
             })
             .child(heading("Reference"))
-            .child(div().child(SharedString::from(
-                if review.node.reference.trim().is_empty() {
-                    "(no reference text, only the key points below)".to_string()
-                } else {
-                    review.node.reference.clone()
-                },
-            )))
+            .child(if review.node.reference.trim().is_empty() {
+                div()
+                    .child("(no reference text, only the key points below)")
+                    .into_any_element()
+            } else {
+                // Markdown, with `$…$` and `$$…$$` drawn as formulas.
+                TextView::markdown(
+                    "review-reference",
+                    SharedString::from(review.node.reference.clone()),
+                )
+                .markdown_extensions(math::extensions(&self.math))
+                .selectable(true)
+                .into_any_element()
+            })
             .child(heading(if review.gave_up {
                 "Key points"
             } else {

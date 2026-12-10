@@ -7,12 +7,10 @@ license.workspace = true
 [dependencies]
 dirs = "6"
 gpui-kit = "=0.13.0"
+# LaTeX in markdown text (`src/math.rs`; `examples/spike3.rs` is the spike).
+image = "0.25"
 nella-ai = { path = "../ai" }
 nella-core = { path = "../core" }
-
-# Only for `examples/spike3.rs` (inline LaTeX). Not part of the shipped app.
-[dev-dependencies]
-image = "0.25"
 ratex-layout = "0.1"
 ratex-parser = "0.1"
 ratex-render = { version = "0.1", features = ["embed-fonts"] }

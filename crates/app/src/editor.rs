@@ -24,6 +24,7 @@ use nella_core::settings::Settings;
 use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
+use crate::math::MathCache;
 
 mod detail;
 mod due;
@@ -279,6 +280,8 @@ pub struct Editor {
     settings_path: Option<PathBuf>,
     /// Works out when concepts are due from their reviews.
     scheduler: Scheduler,
+    /// Drawn LaTeX formulas, kept between frames (`crate::math`).
+    math: MathCache,
 }
 
 impl Editor {
@@ -304,6 +307,7 @@ impl Editor {
             }),
             None => Settings::default(),
         };
+        let scheduler = Scheduler::with_retention(settings.desired_retention());
         let mut editor = Self {
             store,
             maps: Vec::new(),
@@ -312,7 +316,8 @@ impl Editor {
             canvas_focus: cx.focus_handle(),
             settings,
             settings_path,
-            scheduler: Scheduler::new(),
+            scheduler,
+            math: MathCache::default(),
         };
         if editor.load_list(window, cx) {
             editor.open_recent(window, cx);

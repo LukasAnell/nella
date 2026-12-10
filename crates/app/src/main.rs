@@ -1,5 +1,6 @@
 mod editor;
 mod graph_view;
+mod math;
 
 use std::path::PathBuf;
 

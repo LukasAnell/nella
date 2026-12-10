@@ -10,6 +10,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::schedule::DESIRED_RETENTION;
+
 /// Settings as stored. A field missing from the file reads as "not set", and
 /// a field this version doesn't know is dropped on the next save.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,10 +23,19 @@ pub struct Settings {
     allow_paste: bool,
     /// Length of the review timer in minutes; 0 means no timer.
     review_timer_minutes: u32,
+    /// The chance of remembering a concept (in percent) that reviews are
+    /// scheduled for; 0 means the default, `DESIRED_RETENTION`.
+    retention_percent: u32,
 }
 
 /// The longest review timer the settings accept, in minutes.
 pub const MAX_TIMER_MINUTES: u32 = 240;
+
+/// The lowest and highest retention the settings accept, in percent. Below
+/// 70 reviews get too far apart to be useful; above 97 the intervals shrink
+/// to days for little gain.
+pub const MIN_RETENTION_PERCENT: u32 = 70;
+pub const MAX_RETENTION_PERCENT: u32 = 97;
 
 /// Why the settings file couldn't be read or written.
 #[derive(Debug)]
@@ -110,6 +121,31 @@ impl Settings {
         self.review_timer_minutes = minutes.unwrap_or(0).min(MAX_TIMER_MINUTES);
     }
 
+    /// The retention in percent, or `None` for the default (90). A
+    /// hand-edited value outside the accepted range reads as the nearest
+    /// end of it.
+    pub fn retention_percent(&self) -> Option<u32> {
+        Some(
+            self.retention_percent
+                .clamp(MIN_RETENTION_PERCENT, MAX_RETENTION_PERCENT),
+        )
+        .filter(|_| self.retention_percent != 0)
+    }
+
+    /// Sets the retention; `None` or 0 means the default, anything else is
+    /// cut to the accepted range.
+    pub fn set_retention_percent(&mut self, percent: Option<u32>) {
+        self.retention_percent = percent
+            .filter(|&p| p != 0)
+            .map_or(0, |p| p.clamp(MIN_RETENTION_PERCENT, MAX_RETENTION_PERCENT));
+    }
+
+    /// The retention to schedule for, as a fraction (0.9 for 90%).
+    pub fn desired_retention(&self) -> f32 {
+        self.retention_percent()
+            .map_or(DESIRED_RETENTION, |p| p as f32 / 100.)
+    }
+
     /// Reads the settings file. A file that doesn't exist yet gives the
     /// defaults (nothing set).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
@@ -171,6 +207,7 @@ impl fmt::Debug for Settings {
             .field("gemini_model", &self.gemini_model())
             .field("allow_paste", &self.allow_paste())
             .field("review_timer_minutes", &self.review_timer_minutes())
+            .field("retention_percent", &self.retention_percent())
             .finish()
     }
 }
@@ -332,6 +369,42 @@ mod tests {
         // A hand-edited file can't go past the cap either.
         let edited: Settings = serde_json::from_str(r#"{"review_timer_minutes": 99999}"#).unwrap();
         assert_eq!(edited.review_timer_minutes(), Some(MAX_TIMER_MINUTES));
+    }
+
+    #[test]
+    fn retention_is_the_default_until_set_and_stays_in_range() {
+        let mut s = Settings::default();
+        assert_eq!(s.retention_percent(), None);
+        assert_eq!(s.desired_retention(), DESIRED_RETENTION);
+        s.set_retention_percent(Some(85));
+        assert_eq!(s.retention_percent(), Some(85));
+        assert!((s.desired_retention() - 0.85).abs() < 1e-6);
+        s.set_retention_percent(Some(99));
+        assert_eq!(s.retention_percent(), Some(MAX_RETENTION_PERCENT));
+        s.set_retention_percent(Some(10));
+        assert_eq!(s.retention_percent(), Some(MIN_RETENTION_PERCENT));
+        s.set_retention_percent(Some(0));
+        assert_eq!(s.retention_percent(), None);
+        s.set_retention_percent(Some(85));
+        s.set_retention_percent(None);
+        assert_eq!(s.retention_percent(), None);
+        // A hand-edited file can't go out of range either, and a file from
+        // before this setting reads as the default.
+        let edited: Settings = serde_json::from_str(r#"{"retention_percent": 100}"#).unwrap();
+        assert_eq!(edited.retention_percent(), Some(MAX_RETENTION_PERCENT));
+        let old: Settings = serde_json::from_str(r#"{"gemini_model": "m"}"#).unwrap();
+        assert_eq!(old.retention_percent(), None);
+    }
+
+    #[test]
+    fn the_retention_is_saved_and_loaded() {
+        let dir = TempDir::new();
+        let mut s = filled();
+        s.set_retention_percent(Some(80));
+        s.save(dir.file()).unwrap();
+        let loaded = Settings::load(dir.file()).unwrap();
+        assert_eq!(loaded.retention_percent(), Some(80));
+        assert_eq!(loaded, s);
     }
 
     #[test]

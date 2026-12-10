@@ -103,6 +103,20 @@ impl Editor {
         cx.notify();
     }
 
+    /// The panel's "Cancel" button while a request runs. Dropping the task
+    /// means its answer is never applied. The request itself can't be
+    /// interrupted: it finishes on its background thread (at most 90 s) and
+    /// its answer is thrown away. The concept stays as it was.
+    pub(super) fn cancel_generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.generating.take().is_some() {
+            report(window, cx, "Generating cancelled.");
+            cx.notify();
+        }
+    }
+
     /// Replaces the concept's reference and key points with the answer as
     /// one undo step and saves. A failure only shows a message and leaves the
     /// concept as it was; so does a concept that was deleted meanwhile, or

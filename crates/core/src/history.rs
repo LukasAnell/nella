@@ -66,6 +66,13 @@ enum Edit {
         index: usize,
         point: KeyPoint,
     },
+    /// The key point `point` moved from place `from` to place `to`.
+    MoveKeyPoint {
+        node: Uuid,
+        point: Uuid,
+        from: usize,
+        to: usize,
+    },
     /// New text for the key point with ID `point`.
     SetKeyPoint {
         node: Uuid,
@@ -325,6 +332,34 @@ impl History {
             return false;
         };
         self.record(Edit::RemoveKeyPoint { node, index, point });
+        true
+    }
+
+    /// Moves a key point to place `to` in the node's list (the last place if
+    /// `to` is past the end) as one step. Moving it where it already is
+    /// records nothing. Returns `false` if the map has no such node, the node
+    /// no such key point, or the node's reference is locked.
+    pub fn move_key_point(
+        &mut self,
+        graph: &mut MapGraph,
+        node: Uuid,
+        point: Uuid,
+        to: usize,
+    ) -> bool {
+        if graph.node(node).is_none_or(|n| n.reference_locked) {
+            return false;
+        }
+        let Some((from, to)) = graph.move_key_point(node, point, to) else {
+            return false;
+        };
+        if from != to {
+            self.record(Edit::MoveKeyPoint {
+                node,
+                point,
+                from,
+                to,
+            });
+        }
         true
     }
 
@@ -614,6 +649,15 @@ fn apply(graph: &mut MapGraph, edit: &Edit, forward: bool) -> Result<(), UndoErr
             .take_key_point(*node, point.id)
             .map(|_| ())
             .ok_or(UndoError::Missing(point.id)),
+        Edit::MoveKeyPoint {
+            node,
+            point,
+            from,
+            to,
+        } => graph
+            .move_key_point(*node, *point, if forward { *to } else { *from })
+            .map(|_| ())
+            .ok_or(UndoError::Missing(*point)),
         Edit::AddLink { index, edge } if forward => restore_edge(graph, *index, edge),
         Edit::RemoveLink { index, edge } if !forward => restore_edge(graph, *index, edge),
         Edit::AddLink { edge, .. } | Edit::RemoveLink { edge, .. } => graph
@@ -780,6 +824,26 @@ mod tests {
             },
         );
         round_trip_after(
+            "move a key point",
+            |g, ids| {
+                for text in ["One", "Two", "Three"] {
+                    g.add_key_point(ids[0], text).unwrap();
+                }
+            },
+            |h, g, ids| {
+                let k = g.node(ids[0]).unwrap().key_points[0].id;
+                assert!(h.move_key_point(g, ids[0], k, 2));
+                let texts: Vec<_> = g
+                    .node(ids[0])
+                    .unwrap()
+                    .key_points
+                    .iter()
+                    .map(|k| k.text.clone())
+                    .collect();
+                assert_eq!(texts, ["Two", "Three", "One"]);
+            },
+        );
+        round_trip_after(
             "remove node with key points",
             |g, ids| {
                 g.set_reference(ids[1], "A reference");
@@ -921,6 +985,63 @@ mod tests {
         assert_eq!(g.node(ids[0]).map(|n| (n.x, n.y)), Some((1., 1.)));
         h.redo(&mut g).unwrap();
         assert_eq!(g.node(ids[0]).unwrap().key_points[0].text, "Closed under +");
+    }
+
+    #[test]
+    fn moving_a_key_point_keeps_the_others_in_order_and_ignores_no_moves() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let points: Vec<Uuid> = ["One", "Two", "Three"]
+            .into_iter()
+            .map(|t| g.add_key_point(ids[0], t).unwrap())
+            .collect();
+        let order = |g: &MapGraph| -> Vec<String> {
+            g.node(ids[0])
+                .unwrap()
+                .key_points
+                .iter()
+                .map(|k| k.text.clone())
+                .collect()
+        };
+
+        // Where it already is, and past the end (the last place).
+        assert!(h.move_key_point(&mut g, ids[0], points[1], 1));
+        assert!(!h.can_undo());
+        assert!(h.move_key_point(&mut g, ids[0], points[0], 99));
+        assert_eq!(order(&g), ["Two", "Three", "One"]);
+        assert!(h.move_key_point(&mut g, ids[0], points[0], 0));
+        assert_eq!(order(&g), ["One", "Two", "Three"]);
+
+        // Unknown node or point.
+        assert!(!h.move_key_point(&mut g, Uuid::now_v7(), points[0], 1));
+        assert!(!h.move_key_point(&mut g, ids[0], Uuid::now_v7(), 1));
+
+        // Undo twice gives the start; the IDs travelled with their text.
+        assert_eq!(h.undo(&mut g), Ok(true));
+        assert_eq!(order(&g), ["Two", "Three", "One"]);
+        assert_eq!(h.undo(&mut g), Ok(true));
+        assert_eq!(order(&g), ["One", "Two", "Three"]);
+        let ids_now: Vec<Uuid> = g
+            .node(ids[0])
+            .unwrap()
+            .key_points
+            .iter()
+            .map(|k| k.id)
+            .collect();
+        assert_eq!(ids_now, points);
+    }
+
+    #[test]
+    fn a_locked_reference_refuses_moving_key_points() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let first = h.add_key_point(&mut g, ids[0], "One").unwrap();
+        h.add_key_point(&mut g, ids[0], "Two").unwrap();
+        h.seal();
+        assert!(h.set_reference_locked(&mut g, ids[0], true));
+        let locked = g.clone();
+        assert!(!h.move_key_point(&mut g, ids[0], first, 1));
+        assert_eq!(g, locked);
     }
 
     #[test]
