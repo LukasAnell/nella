@@ -38,14 +38,14 @@ impl Default for Viewport {
 
 impl Viewport {
     /// `origin` is the canvas's top-left in window coordinates.
-    pub fn to_graph(&self, origin: Point<Pixels>, position: Point<Pixels>) -> Pos {
+    pub fn to_graph(self, origin: Point<Pixels>, position: Point<Pixels>) -> Pos {
         (
             (f32::from(position.x) - f32::from(origin.x) - self.pan.0) / self.zoom,
             (f32::from(position.y) - f32::from(origin.y) - self.pan.1) / self.zoom,
         )
     }
 
-    pub fn to_screen(&self, origin: Point<Pixels>, (x, y): Pos) -> Point<Pixels> {
+    pub fn to_screen(self, origin: Point<Pixels>, (x, y): Pos) -> Point<Pixels> {
         point(
             px(f32::from(origin.x) + x * self.zoom + self.pan.0),
             px(f32::from(origin.y) + y * self.zoom + self.pan.1),
