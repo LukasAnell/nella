@@ -13,24 +13,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::schedule::DESIRED_RETENTION;
 
-/// A set of colours the app can be drawn in. The colours themselves are
-/// the app's business; the settings only remember which one was chosen.
+/// How the app is coloured. The colours themselves are the app's business;
+/// the settings only remember which one was chosen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Palette {
+pub enum ThemeChoice {
+    /// Plain light or dark, whichever the system is set to.
+    System,
+    /// Plain light.
+    Light,
+    /// Plain dark.
+    Dark,
+    /// The Night Market palette (dark).
     #[default]
     NightMarket,
+    /// The Tsukimi palette (dark).
     Tsukimi,
-}
-
-/// Light or dark, or whichever the system is set to.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Appearance {
-    #[default]
-    System,
-    Light,
-    Dark,
 }
 
 /// Settings as stored. A field missing from the file reads as "not set", and
@@ -48,9 +46,7 @@ pub struct Settings {
     /// scheduled for; 0 means the default, `DESIRED_RETENTION`.
     retention_percent: u32,
     /// The colours; Night Market until changed.
-    palette: Palette,
-    /// Light, dark or follow the system; the system until changed.
-    appearance: Appearance,
+    theme: ThemeChoice,
 }
 
 /// The longest review timer the settings accept, in minutes.
@@ -170,18 +166,12 @@ impl Settings {
             .map_or(DESIRED_RETENTION, |p| p as f32 / 100.)
     }
 
-    pub fn palette(&self) -> Palette {
-        self.palette
+    pub fn theme(&self) -> ThemeChoice {
+        self.theme
     }
 
-    pub fn appearance(&self) -> Appearance {
-        self.appearance
-    }
-
-    /// Sets the colours and whether they are light, dark or follow the system.
-    pub fn set_look(&mut self, palette: Palette, appearance: Appearance) {
-        self.palette = palette;
-        self.appearance = appearance;
+    pub fn set_theme(&mut self, theme: ThemeChoice) {
+        self.theme = theme;
     }
 
     /// Reads the settings file. A file that doesn't exist yet gives the
@@ -246,8 +236,7 @@ impl fmt::Debug for Settings {
             .field("allow_paste", &self.allow_paste())
             .field("review_timer_minutes", &self.review_timer_minutes())
             .field("retention_percent", &self.retention_percent())
-            .field("palette", &self.palette())
-            .field("appearance", &self.appearance())
+            .field("theme", &self.theme())
             .finish()
     }
 }
@@ -448,35 +437,40 @@ mod tests {
     }
 
     #[test]
-    fn the_look_is_night_market_following_the_system_until_set() {
-        let s = Settings::default();
-        assert_eq!(s.palette(), Palette::NightMarket);
-        assert_eq!(s.appearance(), Appearance::System);
-        // A file from before these settings existed reads the same.
+    fn the_theme_is_night_market_until_set() {
+        assert_eq!(Settings::default().theme(), ThemeChoice::NightMarket);
+        // A file from before the setting existed reads the same, and so does
+        // one from the short time when it was two fields.
         let old: Settings = serde_json::from_str(r#"{"gemini_model": "m"}"#).unwrap();
-        assert_eq!(old.palette(), Palette::NightMarket);
-        assert_eq!(old.appearance(), Appearance::System);
+        assert_eq!(old.theme(), ThemeChoice::NightMarket);
+        let older: Settings =
+            serde_json::from_str(r#"{"palette": "tsukimi", "appearance": "dark"}"#).unwrap();
+        assert_eq!(older.theme(), ThemeChoice::NightMarket);
     }
 
     #[test]
-    fn the_look_is_saved_and_loaded_by_name() {
+    fn the_theme_is_saved_and_loaded_by_name() {
         let dir = TempDir::new();
-        let mut s = filled();
-        s.set_look(Palette::Tsukimi, Appearance::Dark);
-        s.save(dir.file()).unwrap();
-        let text = fs::read_to_string(dir.file()).unwrap();
-        assert!(text.contains(r#""palette": "tsukimi""#));
-        assert!(text.contains(r#""appearance": "dark""#));
-        let loaded = Settings::load(dir.file()).unwrap();
-        assert_eq!(loaded.palette(), Palette::Tsukimi);
-        assert_eq!(loaded.appearance(), Appearance::Dark);
-        assert_eq!(loaded, s);
+        for (theme, name) in [
+            (ThemeChoice::System, "system"),
+            (ThemeChoice::Light, "light"),
+            (ThemeChoice::Dark, "dark"),
+            (ThemeChoice::NightMarket, "night_market"),
+            (ThemeChoice::Tsukimi, "tsukimi"),
+        ] {
+            let mut s = filled();
+            s.set_theme(theme);
+            s.save(dir.file()).unwrap();
+            let text = fs::read_to_string(dir.file()).unwrap();
+            assert!(text.contains(&format!(r#""theme": "{name}""#)), "{name}");
+            assert_eq!(Settings::load(dir.file()).unwrap(), s);
+        }
     }
 
     #[test]
-    fn an_unknown_palette_is_an_error_not_a_silent_default() {
+    fn an_unknown_theme_is_an_error_not_a_silent_default() {
         let dir = TempDir::new();
-        fs::write(dir.file(), r#"{"palette": "neon"}"#).unwrap();
+        fs::write(dir.file(), r#"{"theme": "neon"}"#).unwrap();
         assert!(matches!(
             Settings::load(dir.file()),
             Err(SettingsError::Syntax(_))

@@ -37,7 +37,7 @@ Two concepts have at most one link between them, of either kind.
 Shortcuts work when the canvas has focus.
 The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map**, **Import…** and, at the bottom, **Settings…**.
 
-Under **Settings…**, **Colours** picks the palette (Night Market or Tsukimi) and whether it is light, dark, or follows your desktop's light/dark setting.
+Under **Settings…**, **Theme** picks how nella looks: plain **Light** or **Dark**, **Follow the system** (light or dark with your desktop's setting), or one of two palettes, **Night Market** and **Tsukimi**.
 It is applied when you save.
 
 Select one concept and a panel opens on the right.

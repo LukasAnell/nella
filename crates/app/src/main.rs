@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
-use nella_core::settings::{Appearance, Palette};
+use nella_core::settings::ThemeChoice;
 use nella_core::store::Store;
 
 use editor::Editor;
@@ -76,7 +76,7 @@ fn main() {
                 })
                 .detach_and_log_err(cx),
                 Err(message) => gpui_kit::open_window(options, cx, move |window, cx| {
-                    theme::apply(Palette::default(), Appearance::System, window, cx);
+                    theme::apply(ThemeChoice::default(), window, cx);
                     cx.new(|_| StartupError(message.into()))
                 })
                 .detach_and_log_err(cx),

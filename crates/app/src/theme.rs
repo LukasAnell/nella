@@ -1,34 +1,26 @@
-//! Colour themes: two palettes, Night Market and Tsukimi, each with a light
-//! and a dark theme. The colours are JSON theme files in `crates/app/themes/`
-//! (gpui-component's `ThemeSet` format), built into the program; this module
-//! registers them and switches between them. Everything on screen reads the
-//! theme (`cx.theme()`), so a switch needs no other code.
+//! Colour themes: plain Light and Dark (gpui-component's own), Follow the
+//! system (those two, switching with the desktop), and the two palettes
+//! Night Market and Tsukimi. The palettes are JSON theme files in
+//! `crates/app/themes/` (gpui-component's `ThemeSet` format), built into the
+//! program; this module registers them and switches between everything.
+//! Everything on screen reads the theme (`cx.theme()`), so a switch needs no
+//! other code.
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
-use nella_core::settings::{Appearance, Palette};
+use nella_core::settings::ThemeChoice;
 
 const NIGHT_MARKET: &str = include_str!("../themes/night-market.json");
 const TSUKIMI: &str = include_str!("../themes/tsukimi.json");
 
-/// The name a palette's themes start with ("Night Market Light", …).
-fn name(palette: Palette) -> &'static str {
-    match palette {
-        Palette::NightMarket => "Night Market",
-        Palette::Tsukimi => "Tsukimi",
-    }
-}
-
 /// What is applied now, kept so a change of the system's appearance knows
 /// whether to follow it.
 #[derive(Clone, Copy)]
-struct Chosen {
-    appearance: Appearance,
-}
+struct Chosen(ThemeChoice);
 
 impl Global for Chosen {}
 
-/// Registers the built-in themes. Call once, after `gpui_kit::init`.
+/// Registers the palettes. Call once, after `gpui_kit::init`.
 pub fn install(cx: &mut App) -> Result<(), String> {
     let registry = ThemeRegistry::global_mut(cx);
     for (what, json) in [("Night Market", NIGHT_MARKET), ("Tsukimi", TSUKIMI)] {
@@ -39,21 +31,33 @@ pub fn install(cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// Switches to `palette` in `appearance`; for `System`, the appearance of
-/// `window` decides. Does nothing if the palette's themes were not installed.
-pub fn apply(palette: Palette, appearance: Appearance, window: &Window, cx: &mut App) {
+/// Switches to `choice`; for `System`, the appearance of `window` decides.
+/// A palette that was not installed leaves the theme as it is.
+pub fn apply(choice: ThemeChoice, window: &Window, cx: &mut App) {
     let registry = ThemeRegistry::global(cx);
-    let find = |mode: &str| {
-        let name = SharedString::from(format!("{} {mode}", name(palette)));
-        registry.themes().get(&name).cloned()
-    };
-    let (Some(light), Some(dark)) = (find("Light"), find("Dark")) else {
-        return;
-    };
-    let mode = match appearance {
-        Appearance::System => ThemeMode::from(window.appearance()),
-        Appearance::Light => ThemeMode::Light,
-        Appearance::Dark => ThemeMode::Dark,
+    let palette = |name: &str| registry.themes().get(&SharedString::from(name)).cloned();
+    let plain_light = registry.default_light_theme().clone();
+    let plain_dark = registry.default_dark_theme().clone();
+    // The themes for the light and the dark slot, and which one to show.
+    let (light, dark, mode) = match choice {
+        ThemeChoice::System => (
+            plain_light,
+            plain_dark,
+            ThemeMode::from(window.appearance()),
+        ),
+        ThemeChoice::Light => (plain_light, plain_dark, ThemeMode::Light),
+        ThemeChoice::Dark => (plain_light, plain_dark, ThemeMode::Dark),
+        ThemeChoice::NightMarket | ThemeChoice::Tsukimi => {
+            let name = if choice == ThemeChoice::NightMarket {
+                "Night Market"
+            } else {
+                "Tsukimi"
+            };
+            let Some(theme) = palette(name) else {
+                return;
+            };
+            (plain_light, theme, ThemeMode::Dark)
+        }
     };
     let theme = Theme::global_mut(cx);
     theme.light_theme = light;
@@ -61,12 +65,12 @@ pub fn apply(palette: Palette, appearance: Appearance, window: &Window, cx: &mut
     // `change` loads the theme of `mode` even if the mode stays the same, so
     // the swapped themes above take effect.
     Theme::change(mode, None, cx);
-    cx.set_global(Chosen { appearance });
+    cx.set_global(Chosen(choice));
 }
 
 /// Follows the system's light or dark setting, if that is what was chosen.
 pub fn follow_system(window: &mut Window, cx: &mut App) {
-    if cx.has_global::<Chosen>() && cx.global::<Chosen>().appearance == Appearance::System {
+    if cx.has_global::<Chosen>() && cx.global::<Chosen>().0 == ThemeChoice::System {
         let mode = ThemeMode::from(window.appearance());
         Theme::change(mode, Some(window), cx);
     }
@@ -85,16 +89,13 @@ mod tests {
     use super::{NIGHT_MARKET, TSUKIMI};
 
     #[test]
-    fn each_palette_file_has_a_light_and_a_dark_theme() {
-        for (set, json) in [("Night Market", NIGHT_MARKET), ("Tsukimi", TSUKIMI)] {
+    fn each_palette_file_has_one_dark_theme_of_its_name() {
+        for (name, json) in [("Night Market", NIGHT_MARKET), ("Tsukimi", TSUKIMI)] {
             let mut registry = ThemeRegistry::default();
             registry.load_themes_from_str(json).unwrap();
             let themes = registry.themes();
-            assert_eq!(themes.len(), 2, "{set}");
-            let light = &themes[format!("{set} Light").as_str()];
-            let dark = &themes[format!("{set} Dark").as_str()];
-            assert_eq!(light.mode, ThemeMode::Light, "{set}");
-            assert_eq!(dark.mode, ThemeMode::Dark, "{set}");
+            assert_eq!(themes.len(), 1, "{name}");
+            assert_eq!(themes[name].mode, ThemeMode::Dark, "{name}");
         }
     }
 }

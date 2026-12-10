@@ -349,7 +349,7 @@ impl Editor {
             }),
             None => Settings::default(),
         };
-        theme::apply(settings.palette(), settings.appearance(), window, cx);
+        theme::apply(settings.theme(), window, cx);
         let scheduler = Scheduler::with_retention(settings.desired_retention());
         let mut editor = Self {
             store,
