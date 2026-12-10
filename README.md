@@ -37,6 +37,10 @@ The header has buttons for **Auto-layout** and **Export**; the sidebar has **New
 Select one concept and a panel opens on the right.
 There you write the concept's **reference** (a short explanation) and its **key points** (the checklist a review will be graded against). Changes are saved as you type, and the header's **Undo** / **Redo** cover them.
 Inside a panel field, Ctrl+Z undoes only that field's typing.
+Enter in a key point moves to the next one, or adds one after the last (Shift+Enter breaks the line), and the arrow buttons next to a key point move it up or down.
+
+The reference is shown in a review as Markdown, with math in LaTeX: `$x^2$` inside a line and `$$…$$` on its own lines are drawn as formulas, and a formula that doesn't parse stays as text.
+Write `\$` for a literal dollar sign: without it, `it costs $5 and $10` turns the text between the two `$` into a formula.
 
 **Generate** asks Google's Gemini to write the reference and key points.
 It needs your own API key and a model name, which you enter under **Settings…** in the sidebar.
@@ -45,11 +49,12 @@ A field left empty in Settings falls back to the environment variable `GEMINI_AP
 Generate sends the concept's title, the map's name and the titles of the concept's prerequisites to Google, and nothing else.
 On Google's free tier, Google may use what you send.
 If the concept already has a reference or key points, nella asks before replacing them, and one **Undo** brings the old text back until you open another map.
+While it runs, the button reads **Cancel generating**: cancelling leaves the concept as it was and ignores the answer (the request itself still finishes in the background, for at most 90 seconds).
 
 **Lock reference**, next to the reference heading, protects a reference you are happy with.
 While it is locked, the reference and key points can be selected and copied but not changed, and Generate and the key-point buttons are off.
 Unlock it with the same button; **Undo** and **Redo** cover locking too.
-The lock is saved with the map and kept by JSON export, import and Duplicate.
+The lock is saved with the map and kept by JSON export and import, including an import that is saved as a copy.
 
 ## Reviews
 
@@ -63,7 +68,7 @@ A review has three steps:
 
 Each saved review is kept with your answer and marks.
 **History** in the panel lists the past reviews of the concept, newest first, with each rating, answer and mark.
-nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time, and never sooner than a day after the last one.
+nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time (you can change that under **Settings…**), and never sooner than a day after the last one.
 The panel shows when the concept is due and about how likely you are to recall it now.
 The JSON export carries the review history, so a backup restores it.
 A JSON file whose map is already in nella is imported as a copy with no history.
@@ -73,6 +78,8 @@ Deleting a map deletes its reviews.
 
 Under **Settings…**, **Allow pasting into review answers** is off by default, so the answer has to come from memory.
 **Review timer** sets a countdown above the answer box; at zero it says "Time's up" and nothing else happens.
+**Retention** (70 to 97 percent, 90 if empty) is the chance of remembering a concept that its reviews are scheduled for; a higher value means more frequent reviews.
+Changing it moves every due date and loses no review.
 
 ## Import and export
 
