@@ -21,19 +21,26 @@ const TITLE_PADDING: f32 = 8.;
 /// How much of its colour a title keeps at the lowest recall (1 = not
 /// faded). Only the title fades: a node's fill is just 1.15 to 1.3 times
 /// lighter than the canvas, so fading it would show nothing, and a title
-/// below 0.6 gets hard to read in every theme.
-const FADE_FLOOR: f32 = 0.6;
+/// below about 0.55 drops under 3 : 1 against the node in Soft Light.
+const FADE_FLOOR: f32 = 0.55;
+/// The recall at and below which a title is faded all the way to
+/// [`FADE_FLOOR`]. Recall is about 90% when a concept comes due and drops
+/// fast after that, so a wider range (it was 50%) made a due concept look
+/// the same as a fresh one.
+const FADE_FULL_AT: f32 = 0.8;
 
 /// How strongly a title is drawn for a concept you can recall with chance
-/// `recall` (0 to 1): fully at 100%, down to [`FADE_FLOOR`] at 50% and
-/// below. A just-due concept (about 90%) is barely faded.
+/// `recall` (0 to 1): fully at 100%, down to [`FADE_FLOOR`] at
+/// [`FADE_FULL_AT`] and below. A concept that has just come due (about
+/// 90%) is halfway.
 fn fade(recall: f32) -> f32 {
     if recall.is_nan() {
         return 1.;
     }
-    let share = ((recall - 0.5) / 0.5).clamp(0., 1.);
+    let share = ((recall - FADE_FULL_AT) / (1. - FADE_FULL_AT)).clamp(0., 1.);
     FADE_FLOOR + (1. - FADE_FLOOR) * share
 }
+
 const ARROW: f32 = 8.;
 /// Radius of the link handles (on the hovered or selected concept), in graph
 /// units.
@@ -688,17 +695,25 @@ impl Scene {
 mod tests {
     // Not `use super::*`: that would bring in gpui's own `test` macro (through
     // `gpui_kit::*`), which then takes the place of `#[test]`.
-    use super::{FADE_FLOOR, fade};
+    use super::{FADE_FLOOR, FADE_FULL_AT, fade};
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6
     }
 
     #[test]
-    fn a_title_fades_from_full_at_certain_recall_to_the_floor_at_half() {
+    fn a_title_fades_from_full_at_certain_recall_to_the_floor() {
         assert!(near(fade(1.), 1.));
-        assert!(near(fade(0.5), FADE_FLOOR));
-        assert!(near(fade(0.75), (1. + FADE_FLOOR) / 2.));
+        assert!(near(fade(FADE_FULL_AT), FADE_FLOOR));
+        // Halfway between the two ends of the range.
+        assert!(near(fade((1. + FADE_FULL_AT) / 2.), (1. + FADE_FLOOR) / 2.));
+    }
+
+    #[test]
+    fn a_concept_that_has_just_come_due_looks_different_from_a_fresh_one() {
+        // Recall is about 90% at the due time with the default retention.
+        assert!(fade(0.95) - fade(0.9) > 0.1);
+        assert!(fade(1.) - fade(0.95) > 0.1);
     }
 
     #[test]
