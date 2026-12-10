@@ -7,7 +7,8 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
@@ -20,6 +21,8 @@ use nella_core::model::{Map, MapGraph};
 use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
+
+mod files;
 
 /// Title of a concept that has just been added.
 const NEW_CONCEPT: &str = "New concept";
@@ -269,7 +272,7 @@ impl Editor {
         match self.store.load_map(id) {
             Ok(Some(graph)) => self.open = Some(OpenMap::new(graph)),
             Ok(None) => {
-                report(window, cx, "This map no longer exists.".into());
+                report(window, cx, "This map no longer exists.");
                 self.load_list(window, cx);
             }
             Err(e) => report(window, cx, format!("Couldn't open the map: {e}")),
@@ -1119,6 +1122,7 @@ impl Editor {
         let canvas_bounds = self.canvas_bounds.clone();
         let editor = cx.entity().downgrade();
         let menu_editor = editor.clone();
+        let export_editor = editor.clone();
 
         v_flex()
             .size_full()
@@ -1177,7 +1181,19 @@ impl Editor {
                             .ghost()
                             .label("Reset view")
                             .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx))),
-                    ),
+                    )
+                    .child(Button::new("export").ghost().label("Export").dropdown_menu(
+                        move |menu, _, _| {
+                            let editor = export_editor.clone();
+                            menu.item(PopupMenuItem::new("JSON (lossless backup)…").on_click(
+                                move |_, window, cx| {
+                                    editor
+                                        .update(cx, |this, cx| this.export_open(window, cx))
+                                        .ok();
+                                },
+                            ))
+                        },
+                    )),
             )
             .child(
                 div()
@@ -1243,10 +1259,12 @@ impl Editor {
     }
 }
 
-/// Shows an error as a notification. Deferred, because the window's
-/// notification layer doesn't exist yet while the editor is being built.
-fn report(window: &mut Window, cx: &mut App, message: String) {
-    window.defer(cx, move |window, cx| window.push_notification(message, cx));
+/// Shows a notification: an error when given plain text, otherwise e.g. a
+/// `Notification::success`. Deferred, because the window's notification
+/// layer doesn't exist yet while the editor is being built.
+fn report(window: &mut Window, cx: &mut App, note: impl Into<Notification>) {
+    let note = note.into();
+    window.defer(cx, move |window, cx| window.push_notification(note, cx));
 }
 
 impl Render for Editor {
@@ -1286,22 +1304,27 @@ impl Render for Editor {
             })
             .collect();
 
-        let sidebar =
-            Sidebar::new("maps")
-                .collapsible(false)
-                .header(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Maps"))
-                        .child(Button::new("new-map").ghost().label("New map").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.name_dialog(NameAction::Create, window, cx)
-                            }),
-                        )),
-                )
-                .child(SidebarMenu::new().children(items));
+        let sidebar = Sidebar::new("maps")
+            .collapsible(false)
+            .header(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Maps"))
+                    .child(
+                        h_flex()
+                            .child(Button::new("import").ghost().label("Import…").on_click(
+                                cx.listener(|this, _, window, cx| this.import_file(window, cx)),
+                            ))
+                            .child(Button::new("new-map").ghost().label("New map").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.name_dialog(NameAction::Create, window, cx)
+                                }),
+                            )),
+                    ),
+            )
+            .child(SidebarMenu::new().children(items));
 
         let main = match &self.open {
             Some(open) => self.graph_pane(open, cx).into_any_element(),
