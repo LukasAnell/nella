@@ -2,7 +2,7 @@
 
 A desktop study app built on the Feynman technique: explain concepts from memory and track what you know as a skill tree.
 
-**Status:** early. The graph editor for building concept maps works; reviews and spaced repetition are planned.
+**Status:** early. The graph editor for building concept maps works, and so do reviews with spaced-repetition scheduling; the skill-tree rules (locking concepts, failure propagation) are planned.
 
 ## Build and run
 
@@ -50,6 +50,25 @@ If the concept already has a reference or key points, nella asks before replacin
 While it is locked, the reference and key points can be selected and copied but not changed, and Generate and the key-point buttons are off.
 Unlock it with the same button; **Undo** and **Redo** cover locking too.
 The lock is saved with the map and kept by JSON export, import and Duplicate.
+
+## Reviews
+
+A concept with key points can be reviewed.
+Select it and press **Review** in the panel, or press **Due (n)** in the map header to see what is due and start from there.
+A review has three steps:
+
+1. **Explain** the concept from memory in the answer box. Only its name is shown. **I don't know where to start** skips to step 2 and counts as a fail.
+2. **Reveal** the reference and key points, and mark each key point: ✓ covered it, ~ partly, ✗ missed it, ⚠ said something wrong.
+3. **Rate** the review as Again, Hard, Good or Easy. nella suggests one from your marks: any ✗ or ⚠ gives Again, otherwise any ~ gives Hard, otherwise Good. Change it if you like, then **Save review**.
+
+Each saved review is kept with your answer and marks.
+nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time, and never sooner than a day after the last one.
+The panel shows when the concept is due and about how likely you are to recall it now.
+Reviews are saved in the database but not in the JSON export, so an exported map does not carry its review history.
+Deleting a map deletes its reviews.
+
+Under **Settings…**, **Allow pasting into review answers** is off by default, so the answer has to come from memory.
+**Review timer** sets a countdown above the answer box; at zero it says "Time's up" and nothing else happens.
 
 ## Import and export
 
