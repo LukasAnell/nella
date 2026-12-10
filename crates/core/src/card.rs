@@ -85,6 +85,9 @@ pub struct Card {
     pub text: String,
     /// What was written about the mark, if anything.
     pub note: Option<String>,
+    /// The other concept the mark was said to be mixed up with, if one was
+    /// picked. The concept may be gone from the map by now.
+    pub mixed_up_with: Option<Uuid>,
     /// When that review was saved.
     pub flagged: Millis,
     /// ✓ answers counted so far in the current run (a ✗ resets it).
@@ -162,6 +165,7 @@ pub fn cards(graph: &MapGraph, reviews: &[Review], answers: &[CardAnswer]) -> Ve
                 key_point_id: mark.key_point_id,
                 text: mark.text.clone(),
                 note: mark.note.clone(),
+                mixed_up_with: mark.mixed_up_with,
                 flagged: review.finished,
                 correct_in_a_row: in_a_row,
                 due: last_event.saturating_add(GAP),
@@ -240,6 +244,18 @@ mod tests {
         assert_eq!(card.flagged, 5);
         assert_eq!(card.correct_in_a_row, 0);
         assert!(!card.cleared);
+    }
+
+    #[test]
+    fn a_card_remembers_the_concept_it_was_mixed_up_with() {
+        let g = graph();
+        let other = Uuid::now_v7();
+        let r = review(&g, 5, &[Covered, Wrong])
+            .with_mixed_up_with(&[None, Some(other)])
+            .unwrap();
+        assert_eq!(only(cards(&g, &[r], &[])).mixed_up_with, Some(other));
+        let plain = review(&g, 5, &[Covered, Wrong]);
+        assert_eq!(only(cards(&g, &[plain], &[])).mixed_up_with, None);
     }
 
     #[test]

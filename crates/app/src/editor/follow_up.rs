@@ -6,6 +6,11 @@
 //!
 //! Like a review, the screen replaces the graph and works on a copy of the
 //! card taken at the start.
+//!
+//! A card whose ⚠ named the concept it was mixed up with asks for a
+//! comparison instead: how the two differ. After the reveal it lists the
+//! other concept's key points and, if the two aren't linked, offers a
+//! related link.
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
@@ -178,18 +183,42 @@ impl Editor {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
 
-        let (prompt, question) = match &shown.card.note {
-            Some(note) => (
-                format!("In a review of “{}” you wrote: “{note}”", shown.title),
-                "Why is that wrong? Explain what is actually true.",
+        // The concept it was mixed up with, if the ⚠ named one that is still
+        // in the map.
+        let other = shown.card.mixed_up_with.and_then(|id| {
+            let node = self.open.as_ref()?.graph.node(id)?;
+            Some((id, node.clone()))
+        });
+        let (prompt, question) = match (&other, &shown.card.note) {
+            (Some((_, other)), note) => (
+                match note {
+                    Some(note) => format!(
+                        "In a review of “{}” you wrote: “{note}”, and said you had mixed it \
+                         up with “{}”.",
+                        shown.title, other.title
+                    ),
+                    None => format!(
+                        "In a review of “{}” you marked something you said as wrong, and \
+                         said you had mixed it up with “{}”.",
+                        shown.title, other.title
+                    ),
+                },
+                format!(
+                    "How is “{}” different from “{}”? Explain what sets them apart.",
+                    shown.title, other.title
+                ),
             ),
-            None => (
+            (None, Some(note)) => (
+                format!("In a review of “{}” you wrote: “{note}”", shown.title),
+                "Why is that wrong? Explain what is actually true.".to_string(),
+            ),
+            (None, None) => (
                 format!(
                     "In a review of “{}” you marked something you said as wrong, \
                      but wrote no note.",
                     shown.title
                 ),
-                "What did you get wrong, and what is actually true?",
+                "What did you get wrong, and what is actually true?".to_string(),
             ),
         };
 
@@ -202,7 +231,12 @@ impl Editor {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(SharedString::from(prompt)),
                 )
-                .child(heading(question))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(SharedString::from(question)),
+                )
                 .child(self.answer_input(&shown.answer))
                 .child(
                     h_flex().child(
@@ -214,6 +248,51 @@ impl Editor {
                 ),
             Stage::Reveal => {
                 let written = shown.answer.read(cx).value();
+                // For a comparison card: the other concept's key points, and
+                // a related link if the two aren't linked yet.
+                let comparison = other.as_ref().map(|(other_id, other)| {
+                    let points: Vec<String> = other
+                        .key_points
+                        .iter()
+                        .map(|k| format!("- {}", k.text.replace(['\r', '\n'], " ")))
+                        .collect();
+                    let points = if points.is_empty() {
+                        "(no key points yet)".to_string()
+                    } else {
+                        points.join("\n")
+                    };
+                    let from = shown.card.node_id;
+                    let to = *other_id;
+                    let linked = self
+                        .open
+                        .as_ref()
+                        .is_some_and(|o| o.graph.edges().iter().any(|e| e.joins(from, to)));
+                    let link = (!linked).then(|| {
+                        Button::new("card-link-related")
+                            .outline()
+                            .label(format!(
+                                "Link “{}” and “{}” as related",
+                                shown.title, other.title
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.link_related(from, vec![to], window, cx)
+                            }))
+                    });
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(format!("Key points of “{}”", other.title)),
+                        )
+                        .child(
+                            TextView::markdown("card-other-key-points", SharedString::from(points))
+                                .markdown_extensions(math::extensions(&self.math))
+                                .selectable(true),
+                        )
+                        .children(link)
+                });
                 v_flex()
                     .gap_3()
                     .child(heading("You wrote"))
@@ -240,6 +319,7 @@ impl Editor {
                         .markdown_extensions(math::extensions(&self.math))
                         .selectable(true),
                     )
+                    .children(comparison)
                     .child(heading("Did you have it right?"))
                     .child(
                         h_flex()

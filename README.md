@@ -87,6 +87,7 @@ When you mark a key point ⚠, a line appears under it where you can write what 
 That makes a **follow-up card** for the key point.
 If you mixed it up with another concept, pick that concept under the note ("Mixed up with…").
 After you save the review, nella offers to link the two as **related** concepts (unless they are already linked).
+The follow-up card of such a mark asks how the two concepts differ instead, and after the reveal lists the other concept's key points (and offers the related link again if they are still not linked).
 A day later it shows in **Due (n)** under "Follow-up cards for ⚠ marks".
 **Answer** shows your note; you explain from memory why it was wrong, see the key point, and grade yourself ✓ or ✗.
 A card is cleared after two ✓ answers in a row, at least a day apart; a ✗ starts the count over.

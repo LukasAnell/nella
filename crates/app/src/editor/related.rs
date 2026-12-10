@@ -1,7 +1,8 @@
 //! Related links offered after a review: when a ⚠ mark says it was mixed up
 //! with another concept and the two aren't linked yet, a dialog asks whether
 //! to link them as related. The ⚠ pick itself is in `review.rs`; the link
-//! is made through `History`, so one undo takes it back.
+//! is made through `History`, so one undo takes it back. The follow-up card
+//! (`follow_up.rs`) offers the same link again.
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -88,7 +89,7 @@ impl Editor {
     /// Links `from` as related to each of `others`, as one undo step, and
     /// saves. A pair that can't be linked any more (a concept deleted, a
     /// link made meanwhile) is skipped.
-    fn link_related(
+    pub(super) fn link_related(
         &mut self,
         from: Uuid,
         others: Vec<Uuid>,
