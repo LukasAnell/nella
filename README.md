@@ -80,7 +80,14 @@ A prerequisite without key points never locks anything.
 When a review has a ✗ or ⚠ mark, nella pulls in the one prerequisite you are least likely to recall, if it was not reviewed in the last few hours.
 It counts in **Due (n)** and is listed under "Pulled in by a failed review" until you review it.
 A Hard review pulls nothing in.
-The JSON export carries the review history, so a backup restores it.
+When you mark a key point ⚠, a line appears under it where you can write what you said that was wrong.
+That makes a **follow-up card** for the key point.
+A day later it shows in **Due (n)** under "Follow-up cards for ⚠ marks".
+**Answer** shows your note; you explain from memory why it was wrong, see the key point, and grade yourself ✓ or ✗.
+A card is cleared after two ✓ answers in a row, at least a day apart; a ✗ starts the count over.
+Marking the same key point ⚠ again in a later review replaces its card.
+Follow-up cards don't change whether a concept is passed or locked.
+The JSON export carries the notes and the card answers as well as the review history, so a backup restores them.
 A JSON file whose map is already in nella is imported as a copy with no history.
 Reviews of concepts that have been deleted are not exported.
 CSV and Markdown carry no reviews.
