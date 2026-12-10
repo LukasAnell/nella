@@ -1,6 +1,6 @@
-//! The open map's canvas: pan and zoom, hit-testing and painting. Follows
-//! spike 2 (`examples/spike2.rs`): one custom-painted canvas, no element per
-//! node. Event handling lives in the editor, which owns the map.
+//! The open map's canvas: pan and zoom, hit-testing and painting. One
+//! custom-painted canvas, no element per node. Event handling lives in the
+//! editor, which owns the map.
 
 use std::collections::{HashMap, HashSet};
 

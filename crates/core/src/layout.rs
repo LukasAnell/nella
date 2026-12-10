@@ -185,8 +185,8 @@ fn reindex(layer: &[usize], index_in_layer: &mut [f32]) {
 mod tests {
     use super::*;
 
-    /// A deterministic random DAG like spike 2's: links go from a lower to a
-    /// higher index, and the last `unlinked` nodes get none.
+    /// A deterministic random DAG: links go from a lower to a higher index,
+    /// and the last `unlinked` nodes get none.
     fn sample_dag(node_count: usize, unlinked: usize) -> Vec<(usize, usize)> {
         let mut seed: u64 = 0x5eed;
         let mut next = move |n: usize| {
