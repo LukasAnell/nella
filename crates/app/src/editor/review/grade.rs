@@ -7,7 +7,7 @@
 //! The call blocks for up to 90 s, so it runs on a background task that
 //! belongs to the `Reviewing` (dropping the review ignores the answer).
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::*;
 use nella_ai::{AiError, GeminiProvider, Grade, GradeRequest, Provider as _, Verdict};
@@ -198,7 +198,11 @@ fn mark_for(verdict: Verdict) -> Mark {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `use super::*`: that would bring in gpui's own `test` macro (through
+    // `gpui_kit::*`), which then takes the place of `#[test]`.
+    use super::mark_for;
+    use nella_ai::Verdict;
+    use nella_core::review::Mark;
 
     #[test]
     fn verdicts_map_onto_the_matching_marks() {

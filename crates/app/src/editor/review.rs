@@ -563,6 +563,8 @@ impl Editor {
             .unwrap_or_default();
         others.sort_by_key(|(_, title)| title.to_lowercase());
         let editor = cx.entity().downgrade();
+        // Built before `points`, whose closures keep `cx` borrowed.
+        let grade_row = self.grade_row(review, muted, cx);
 
         let points = review.node.key_points.iter().enumerate().map(|(i, point)| {
             let marked = review.marks[i];
@@ -691,7 +693,7 @@ impl Editor {
                 .selectable(true)
                 .into_any_element()
             })
-            .children(self.grade_row(review, muted, cx))
+            .children(grade_row)
             .child(heading(if review.gave_up {
                 "Key points"
             } else {
