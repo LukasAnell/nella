@@ -63,6 +63,9 @@ CREATE TABLE key_points (
 ) STRICT;
 CREATE INDEX key_points_node ON key_points(node_id);
 "#,
+    r#"
+ALTER TABLE nodes ADD COLUMN reference_locked INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 #[derive(Debug)]
@@ -208,7 +211,7 @@ impl Store {
         // rowid order = first-saved order, so nodes and links come back in
         // the order the map holds them.
         let mut stmt = self.conn.prepare(
-            "SELECT id, map_id, title, notes, reference, x, y, created, updated
+            "SELECT id, map_id, title, notes, reference, x, y, created, updated, reference_locked
              FROM nodes WHERE map_id = ?1 ORDER BY rowid",
         )?;
         let mut nodes = stmt
@@ -220,8 +223,7 @@ impl Store {
                     notes: row.get(3)?,
                     reference: row.get(4)?,
                     key_points: Vec::new(),
-                    // Not stored yet (the next commit adds the column).
-                    reference_locked: false,
+                    reference_locked: row.get(9)?,
                     x: row.get(5)?,
                     y: row.get(6)?,
                     created: row.get(7)?,
@@ -293,12 +295,14 @@ impl Store {
         // first and cascade-delete its links.
         {
             let mut upsert = tx.prepare(
-                "INSERT INTO nodes (id, map_id, title, notes, reference, x, y, created, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO nodes (id, map_id, title, notes, reference, x, y, created, updated,
+                                    reference_locked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                      map_id = excluded.map_id, title = excluded.title, notes = excluded.notes,
                      reference = excluded.reference, x = excluded.x, y = excluded.y,
-                     created = excluded.created, updated = excluded.updated",
+                     created = excluded.created, updated = excluded.updated,
+                     reference_locked = excluded.reference_locked",
             )?;
             for n in graph.nodes() {
                 upsert.execute(params![
@@ -311,6 +315,7 @@ impl Store {
                     n.y,
                     n.created,
                     n.updated,
+                    n.reference_locked,
                 ])?;
             }
         }
@@ -487,6 +492,7 @@ mod tests {
         g.add_key_point(m, "Rows × columns").unwrap();
         g.add_key_point(m, "Columns are the images of the basis vectors")
             .unwrap();
+        g.set_reference_locked(m, true);
         g.add_requires(v, m).unwrap();
         g.add_requires(m, d).unwrap();
         g
@@ -788,5 +794,61 @@ mod tests {
         assert_eq!(node.notes, "kept");
         assert_eq!(node.reference, "");
         assert!(node.key_points.is_empty());
+    }
+
+    /// A database from before the locked reference (schema version 2): its
+    /// concepts come back unlocked, with their references intact.
+    #[test]
+    fn old_database_gains_unlocked_references() {
+        let db = TempDb::new();
+        let (map_id, node_id) = (Uuid::now_v7(), Uuid::now_v7());
+        {
+            let conn = Connection::open(&db.0).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO maps (id, name, created, updated) VALUES (?1, 'Old', 1, 1)",
+                params![map_id.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, map_id, title, notes, reference, x, y, created, updated)
+                 VALUES (?1, ?2, 'Vectors', '', 'kept', 1.5, 2.5, 1, 1)",
+                params![node_id.as_bytes(), map_id.as_bytes()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db.0).unwrap();
+        let g = store.load_map(map_id).unwrap().unwrap();
+        let node = g.node(node_id).unwrap();
+        assert_eq!(node.reference, "kept");
+        assert!(!node.reference_locked);
+    }
+
+    #[test]
+    fn locking_and_unlocking_a_reference_is_saved() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = sample_map();
+        let (map_id, id) = (g.map().id, g.nodes()[0].id);
+        store.save_map(&g).unwrap();
+        let locked = |store: &Store| {
+            store
+                .load_map(map_id)
+                .unwrap()
+                .unwrap()
+                .node(id)
+                .unwrap()
+                .reference_locked
+        };
+        assert!(!locked(&store));
+
+        g.set_reference_locked(id, true);
+        store.save_map(&g).unwrap();
+        assert!(locked(&store));
+
+        g.set_reference_locked(id, false);
+        store.save_map(&g).unwrap();
+        assert!(!locked(&store));
     }
 }
