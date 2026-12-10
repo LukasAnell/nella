@@ -298,6 +298,29 @@ impl Store {
         Ok(())
     }
 
+    /// Whether any ID of the map, its nodes or its links is already in the
+    /// database. Check before saving a map from outside (an import):
+    /// [`save_map`](Self::save_map) would update a record of another map
+    /// that has the same ID, moving it into this one.
+    pub fn uses_any_id(&self, graph: &MapGraph) -> Result<bool, StoreError> {
+        let tables = [
+            ("maps", vec![graph.map().id]),
+            ("nodes", graph.nodes().iter().map(|n| n.id).collect()),
+            ("edges", graph.edges().iter().map(|e| e.id).collect()),
+        ];
+        for (table, ids) in tables {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)"
+            ))?;
+            for id in ids {
+                if stmt.query_row(params![id.as_bytes()], |row| row.get::<_, bool>(0))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Deletes the map with all its nodes and links. Returns `false` if there
     /// was no such map.
     pub fn delete_map(&self, id: Uuid) -> Result<bool, StoreError> {
@@ -392,6 +415,37 @@ mod tests {
         let g = sample_map();
         store.save_map(&g).unwrap();
         assert_eq!(store.load_map(g.map().id).unwrap(), Some(g));
+    }
+
+    #[test]
+    fn uses_any_id_finds_a_map_node_or_link_id() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        assert!(!store.uses_any_id(&g).unwrap());
+        store.save_map(&g).unwrap();
+        assert!(store.uses_any_id(&g).unwrap());
+        // A copy shares no IDs.
+        assert!(!store.uses_any_id(&g.duplicate("Copy")).unwrap());
+        // A new map ID, but the nodes' IDs are taken.
+        let mut map = g.map().clone();
+        map.id = Uuid::now_v7();
+        let nodes = g
+            .nodes()
+            .iter()
+            .map(|n| Node {
+                map_id: map.id,
+                ..n.clone()
+            })
+            .collect();
+        let taken_nodes = MapGraph::from_parts(map, nodes, Vec::new()).unwrap();
+        assert!(store.uses_any_id(&taken_nodes).unwrap());
+        // All new IDs except one link's.
+        let copy = g.duplicate("Copy");
+        let mut edges = copy.edges().to_vec();
+        edges[0].id = g.edges()[0].id;
+        let taken_link =
+            MapGraph::from_parts(copy.map().clone(), copy.nodes().to_vec(), edges).unwrap();
+        assert!(store.uses_any_id(&taken_link).unwrap());
     }
 
     #[test]
