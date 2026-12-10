@@ -1,6 +1,7 @@
 mod editor;
 mod graph_view;
 mod math;
+mod theme;
 
 use std::path::PathBuf;
 
@@ -55,6 +56,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            if let Err(e) = theme::install(cx) {
+                eprintln!("nella: {e}");
+            }
+            theme::apply(theme::Palette::NightMarket, theme::Appearance::System, cx);
             editor::bind_keys(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -65,6 +70,7 @@ fn main() {
             };
             match open_store() {
                 Ok(store) => gpui_kit::open_window(options, cx, move |window, cx| {
+                    theme::watch_system(window, cx);
                     cx.new(|cx| Editor::new(store, settings_path(), window, cx))
                 })
                 .detach_and_log_err(cx),
