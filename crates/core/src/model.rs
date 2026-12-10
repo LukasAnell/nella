@@ -393,6 +393,48 @@ impl MapGraph {
         }
         Ok(())
     }
+
+    /// A copy of the map named `name`, with new IDs for the map, its nodes
+    /// and links, all created now. Titles, notes, positions, links and their
+    /// order are the same.
+    pub fn duplicate(&self, name: impl Into<String>) -> Self {
+        let now = now_millis();
+        let map_id = Uuid::now_v7();
+        let new_ids: HashMap<Uuid, Uuid> =
+            self.nodes.iter().map(|n| (n.id, Uuid::now_v7())).collect();
+        Self {
+            map: Map {
+                id: map_id,
+                name: name.into(),
+                created: now,
+                updated: now,
+            },
+            nodes: self
+                .nodes
+                .iter()
+                .map(|n| Node {
+                    id: new_ids[&n.id],
+                    map_id,
+                    created: now,
+                    updated: now,
+                    ..n.clone()
+                })
+                .collect(),
+            edges: self
+                .edges
+                .iter()
+                .map(|e| Edge {
+                    id: Uuid::now_v7(),
+                    map_id,
+                    from_node: new_ids[&e.from_node],
+                    to_node: new_ids[&e.to_node],
+                    kind: e.kind,
+                    created: now,
+                    updated: now,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -770,5 +812,49 @@ mod tests {
             MapGraph::from_parts(map, nodes, edges),
             Err(LoadError::DuplicateId(id))
         );
+    }
+
+    #[test]
+    fn duplicate_has_new_ids_and_the_same_content() {
+        let (mut g, ids) = map_with(&["a", "b", "c"]);
+        g.set_notes(ids[0], "notes");
+        g.move_node(ids[1], 10., 20.);
+        g.add_requires(ids[0], ids[1]).unwrap();
+        g.add_requires(ids[1], ids[2]).unwrap();
+        let copy = g.duplicate("Copy");
+
+        assert_eq!(copy.map().name, "Copy");
+        assert_ne!(copy.map().id, g.map().id);
+        let old_ids: HashSet<Uuid> = g
+            .nodes()
+            .iter()
+            .map(|n| n.id)
+            .chain(g.edges().iter().map(|e| e.id))
+            .collect();
+        for (a, b) in g.nodes().iter().zip(copy.nodes()) {
+            assert!(!old_ids.contains(&b.id));
+            assert_eq!(b.map_id, copy.map().id);
+            assert_eq!(
+                (&a.title, &a.notes, a.x, a.y),
+                (&b.title, &b.notes, b.x, b.y)
+            );
+        }
+        // Same links between the corresponding nodes, in the same order.
+        let index = |graph: &MapGraph, id| graph.nodes().iter().position(|n| n.id == id);
+        for (a, b) in g.edges().iter().zip(copy.edges()) {
+            assert!(!old_ids.contains(&b.id));
+            assert_eq!(b.map_id, copy.map().id);
+            assert_eq!(index(&g, a.from_node), index(&copy, b.from_node));
+            assert_eq!(index(&g, a.to_node), index(&copy, b.to_node));
+        }
+        assert_eq!(copy.nodes().len(), g.nodes().len());
+        assert_eq!(copy.edges().len(), g.edges().len());
+        // It passes the same checks as a map loaded from the database.
+        let rebuilt = MapGraph::from_parts(
+            copy.map().clone(),
+            copy.nodes().to_vec(),
+            copy.edges().to_vec(),
+        );
+        assert_eq!(rebuilt, Ok(copy));
     }
 }
