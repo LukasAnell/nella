@@ -11,7 +11,7 @@ use std::fmt;
 
 use uuid::Uuid;
 
-use crate::model::{Edge, LinkError, LoadError, MapGraph, RemovedNode};
+use crate::model::{Edge, KeyPoint, LinkError, LoadError, MapGraph, RemovedNode};
 
 /// How many undo steps [`History::new`] keeps.
 pub const DEFAULT_LIMIT: usize = 100;
@@ -41,6 +41,29 @@ enum Edit {
     },
     SetNotes {
         id: Uuid,
+        old: String,
+        new: String,
+    },
+    SetReference {
+        id: Uuid,
+        old: String,
+        new: String,
+    },
+    /// A new key point, at `index` in the node's list.
+    AddKeyPoint {
+        node: Uuid,
+        index: usize,
+        point: KeyPoint,
+    },
+    RemoveKeyPoint {
+        node: Uuid,
+        index: usize,
+        point: KeyPoint,
+    },
+    /// New text for the key point with ID `point`.
+    SetKeyPoint {
+        node: Uuid,
+        point: Uuid,
         old: String,
         new: String,
     },
@@ -131,8 +154,8 @@ impl History {
         self.text_open = false;
     }
 
-    /// Ends the current text edit: the next change to a title, notes or the
-    /// map name starts a new step. Call when a text field closes or loses
+    /// Ends the current text edit: the next change to a title, notes,
+    /// reference, key point or the map name starts a new step. Call when a text field closes or loses
     /// focus.
     pub fn seal(&mut self) {
         self.text_open = false;
@@ -195,6 +218,81 @@ impl History {
             graph.set_notes(id, new.clone());
             self.record(Edit::SetNotes { id, old, new });
         }
+        true
+    }
+
+    /// Returns `false` if the map has no such node.
+    pub fn set_reference(
+        &mut self,
+        graph: &mut MapGraph,
+        id: Uuid,
+        reference: impl Into<String>,
+    ) -> bool {
+        let Some(old) = graph.node(id).map(|n| n.reference.clone()) else {
+            return false;
+        };
+        let new = reference.into();
+        if old != new {
+            graph.set_reference(id, new.clone());
+            self.record(Edit::SetReference { id, old, new });
+        }
+        true
+    }
+
+    /// Appends a key point as one step and returns its ID, or `None` if the
+    /// map has no such node. Setting its text next, before any other edit or
+    /// [`seal`](Self::seal), joins that step, so undo removes the written
+    /// key point at once.
+    pub fn add_key_point(
+        &mut self,
+        graph: &mut MapGraph,
+        node: Uuid,
+        text: impl Into<String>,
+    ) -> Option<Uuid> {
+        let id = graph.add_key_point(node, text)?;
+        let points = &graph.node(node)?.key_points;
+        let index = points.len() - 1;
+        let point = points[index].clone();
+        self.record(Edit::AddKeyPoint { node, index, point });
+        Some(id)
+    }
+
+    /// Returns `false` if the map has no such node, or the node no such key
+    /// point.
+    pub fn set_key_point(
+        &mut self,
+        graph: &mut MapGraph,
+        node: Uuid,
+        point: Uuid,
+        text: impl Into<String>,
+    ) -> bool {
+        let Some(old) = graph
+            .node(node)
+            .and_then(|n| n.key_points.iter().find(|k| k.id == point))
+            .map(|k| k.text.clone())
+        else {
+            return false;
+        };
+        let new = text.into();
+        if old != new {
+            graph.set_key_point(node, point, new.clone());
+            self.record(Edit::SetKeyPoint {
+                node,
+                point,
+                old,
+                new,
+            });
+        }
+        true
+    }
+
+    /// Returns `false` if the map has no such node, or the node no such key
+    /// point.
+    pub fn remove_key_point(&mut self, graph: &mut MapGraph, node: Uuid, point: Uuid) -> bool {
+        let Some((index, point)) = graph.take_key_point(node, point) else {
+            return false;
+        };
+        self.record(Edit::RemoveKeyPoint { node, index, point });
         true
     }
 
@@ -333,7 +431,11 @@ impl History {
         self.redo.clear();
         let is_text = matches!(
             edit,
-            Edit::RenameMap { .. } | Edit::RenameNode { .. } | Edit::SetNotes { .. }
+            Edit::RenameMap { .. }
+                | Edit::RenameNode { .. }
+                | Edit::SetNotes { .. }
+                | Edit::SetReference { .. }
+                | Edit::SetKeyPoint { .. }
         );
         if is_text
             && self.text_open
@@ -347,7 +449,7 @@ impl History {
             }
             return;
         }
-        self.text_open = is_text || matches!(edit, Edit::AddNode(_));
+        self.text_open = is_text || matches!(edit, Edit::AddNode(_) | Edit::AddKeyPoint { .. });
         self.undo.push_back(edit);
         if self.undo.len() > self.limit {
             self.undo.pop_front();
@@ -356,14 +458,40 @@ impl History {
 }
 
 /// Joins `next` into `last` if both edit the same text, or if `next` names
-/// the node `last` added.
+/// the node, or writes the key point, that `last` added.
 fn merge(last: &mut Edit, next: &Edit) -> bool {
     match (last, next) {
         (Edit::AddNode(added), Edit::RenameNode { id, new, .. }) if added.node.id == *id => {
             added.node.title.clone_from(new);
             true
         }
+        (
+            Edit::AddKeyPoint { node, point, .. },
+            Edit::SetKeyPoint {
+                node: next_node,
+                point: next_point,
+                new,
+                ..
+            },
+        ) if node == next_node && point.id == *next_point => {
+            point.text.clone_from(new);
+            true
+        }
         (Edit::RenameMap { new, .. }, Edit::RenameMap { new: next_new, .. }) => {
+            new.clone_from(next_new);
+            true
+        }
+        (
+            Edit::SetKeyPoint {
+                node, point, new, ..
+            },
+            Edit::SetKeyPoint {
+                node: next_node,
+                point: next_point,
+                new: next_new,
+                ..
+            },
+        ) if node == next_node && point == next_point => {
             new.clone_from(next_new);
             true
         }
@@ -382,6 +510,14 @@ fn merge(last: &mut Edit, next: &Edit) -> bool {
                 new: next_new,
                 ..
             },
+        )
+        | (
+            Edit::SetReference { id, new, .. },
+            Edit::SetReference {
+                id: next_id,
+                new: next_new,
+                ..
+            },
         ) if *id == *next_id => {
             new.clone_from(next_new);
             true
@@ -394,7 +530,9 @@ fn is_noop(edit: &Edit) -> bool {
     match edit {
         Edit::RenameMap { old, new }
         | Edit::RenameNode { old, new, .. }
-        | Edit::SetNotes { old, new, .. } => old == new,
+        | Edit::SetNotes { old, new, .. }
+        | Edit::SetReference { old, new, .. }
+        | Edit::SetKeyPoint { old, new, .. } => old == new,
         Edit::MoveNode { from, to, .. } => from == to,
         _ => false,
     }
@@ -423,6 +561,23 @@ fn apply(graph: &mut MapGraph, edit: &Edit, forward: bool) -> Result<(), UndoErr
         }
         Edit::RenameNode { id, old, new } => found(graph.rename_node(*id, pick(old, new)), *id),
         Edit::SetNotes { id, old, new } => found(graph.set_notes(*id, pick(old, new)), *id),
+        Edit::SetReference { id, old, new } => found(graph.set_reference(*id, pick(old, new)), *id),
+        Edit::SetKeyPoint {
+            node,
+            point,
+            old,
+            new,
+        } => found(graph.set_key_point(*node, *point, pick(old, new)), *point),
+        Edit::AddKeyPoint { node, index, point } if forward => {
+            restore_key_point(graph, *node, *index, point)
+        }
+        Edit::RemoveKeyPoint { node, index, point } if !forward => {
+            restore_key_point(graph, *node, *index, point)
+        }
+        Edit::AddKeyPoint { node, point, .. } | Edit::RemoveKeyPoint { node, point, .. } => graph
+            .take_key_point(*node, point.id)
+            .map(|_| ())
+            .ok_or(UndoError::Missing(point.id)),
         Edit::AddLink { index, edge } if forward => restore_edge(graph, *index, edge),
         Edit::RemoveLink { index, edge } if !forward => restore_edge(graph, *index, edge),
         Edit::AddLink { edge, .. } | Edit::RemoveLink { edge, .. } => graph
@@ -444,6 +599,17 @@ fn found(ok: bool, id: Uuid) -> Result<(), UndoError> {
 fn restore_node(graph: &mut MapGraph, removed: &RemovedNode) -> Result<(), UndoError> {
     graph
         .restore_node(removed.clone())
+        .map_err(UndoError::Restore)
+}
+
+fn restore_key_point(
+    graph: &mut MapGraph,
+    node: Uuid,
+    index: usize,
+    point: &KeyPoint,
+) -> Result<(), UndoError> {
+    graph
+        .restore_key_point(node, index, point.clone())
         .map_err(UndoError::Restore)
 }
 
@@ -494,7 +660,18 @@ mod tests {
     /// Makes one edit through a fresh history on the sample map, then checks
     /// that undo restores the map and redo the edit, twice over.
     fn round_trip(name: &str, edit: impl FnOnce(&mut History, &mut MapGraph, &[Uuid])) {
+        round_trip_after(name, |_, _| {}, edit);
+    }
+
+    /// Like [`round_trip`], with `setup` changing the sample map first,
+    /// outside the history.
+    fn round_trip_after(
+        name: &str,
+        setup: impl FnOnce(&mut MapGraph, &[Uuid]),
+        edit: impl FnOnce(&mut History, &mut MapGraph, &[Uuid]),
+    ) {
         let (mut g, ids) = sample();
+        setup(&mut g, &ids);
         let mut h = History::new();
         let before = g.without_updated();
         edit(&mut h, &mut g, &ids);
@@ -522,6 +699,47 @@ mod tests {
         round_trip("set notes", |h, g, ids| {
             assert!(h.set_notes(g, ids[0], "Some notes"));
         });
+        round_trip("set reference", |h, g, ids| {
+            assert!(h.set_reference(g, ids[0], "A reference"));
+        });
+        round_trip("add key point", |h, g, ids| {
+            h.add_key_point(g, ids[0], "One").unwrap();
+        });
+        round_trip("add and write key point", |h, g, ids| {
+            let k = h.add_key_point(g, ids[0], "").unwrap();
+            assert!(h.set_key_point(g, ids[0], k, "Written"));
+        });
+        round_trip_after(
+            "edit key point",
+            |g, ids| {
+                g.add_key_point(ids[0], "One").unwrap();
+            },
+            |h, g, ids| {
+                let k = g.node(ids[0]).unwrap().key_points[0].id;
+                assert!(h.set_key_point(g, ids[0], k, "Two"));
+            },
+        );
+        round_trip_after(
+            "remove the middle key point",
+            |g, ids| {
+                for text in ["One", "Two", "Three"] {
+                    g.add_key_point(ids[0], text).unwrap();
+                }
+            },
+            |h, g, ids| {
+                let k = g.node(ids[0]).unwrap().key_points[1].id;
+                assert!(h.remove_key_point(g, ids[0], k));
+            },
+        );
+        round_trip_after(
+            "remove node with key points",
+            |g, ids| {
+                g.set_reference(ids[1], "A reference");
+                g.add_key_point(ids[1], "One").unwrap();
+                g.add_key_point(ids[1], "Two").unwrap();
+            },
+            |h, g, ids| assert!(h.remove_node(g, ids[1])),
+        );
         round_trip("move node", |h, g, ids| {
             assert!(h.move_node(g, ids[0], 10., 20.));
         });
@@ -611,6 +829,91 @@ mod tests {
         h.undo(&mut g).unwrap();
         assert_eq!(notes(&g), "");
         assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn typing_a_reference_or_key_point_is_one_step_each() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let (first, second) = (
+            g.add_key_point(ids[0], "").unwrap(),
+            g.add_key_point(ids[0], "").unwrap(),
+        );
+        for text in ["A", "A g", "A grid"] {
+            h.set_reference(&mut g, ids[0], text);
+        }
+        for text in ["R", "Ro", "Rows"] {
+            h.set_key_point(&mut g, ids[0], first, text);
+        }
+        for text in ["C", "Co", "Cols"] {
+            h.set_key_point(&mut g, ids[0], second, text);
+        }
+        let node = |g: &MapGraph| g.node(ids[0]).unwrap().clone();
+        h.undo(&mut g).unwrap(); // second key point
+        assert_eq!(node(&g).key_points[1].text, "");
+        assert_eq!(node(&g).key_points[0].text, "Rows");
+        h.undo(&mut g).unwrap(); // first key point
+        assert_eq!(node(&g).key_points[0].text, "");
+        assert_eq!(node(&g).reference, "A grid");
+        h.undo(&mut g).unwrap(); // reference
+        assert_eq!(node(&g).reference, "");
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn adding_and_writing_a_key_point_is_one_step() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        h.move_node(&mut g, ids[0], 1., 1.);
+        let k = h.add_key_point(&mut g, ids[0], "").unwrap();
+        h.set_key_point(&mut g, ids[0], k, "Cl");
+        h.set_key_point(&mut g, ids[0], k, "Closed under +");
+        h.undo(&mut g).unwrap();
+        assert!(g.node(ids[0]).unwrap().key_points.is_empty());
+        assert_eq!(g.node(ids[0]).map(|n| (n.x, n.y)), Some((1., 1.)));
+        h.redo(&mut g).unwrap();
+        assert_eq!(g.node(ids[0]).unwrap().key_points[0].text, "Closed under +");
+    }
+
+    #[test]
+    fn seal_ends_writing_a_new_key_point() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let k = h.add_key_point(&mut g, ids[0], "").unwrap();
+        h.seal();
+        h.set_key_point(&mut g, ids[0], k, "text");
+        h.undo(&mut g).unwrap();
+        assert_eq!(g.node(ids[0]).unwrap().key_points[0].text, "");
+        h.undo(&mut g).unwrap();
+        assert!(g.node(ids[0]).unwrap().key_points.is_empty());
+    }
+
+    #[test]
+    fn key_point_edits_to_missing_things_record_nothing() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let k = g.add_key_point(ids[0], "One").unwrap();
+        let missing = Uuid::now_v7();
+        assert!(h.add_key_point(&mut g, missing, "x").is_none());
+        assert!(!h.set_reference(&mut g, missing, "x"));
+        assert!(!h.set_key_point(&mut g, missing, k, "x"));
+        assert!(!h.set_key_point(&mut g, ids[0], missing, "x"));
+        assert!(!h.remove_key_point(&mut g, ids[0], missing));
+        assert!(h.set_key_point(&mut g, ids[0], k, "One"));
+        assert!(h.set_reference(&mut g, ids[0], ""));
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn a_key_point_step_that_no_longer_fits_is_refused() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let k = h.add_key_point(&mut g, ids[0], "One").unwrap();
+        g.remove_key_point(ids[0], k); // bypasses the history
+        let before = g.clone();
+        assert_eq!(h.undo(&mut g), Err(UndoError::Missing(k)));
+        assert_eq!(g, before);
+        assert!(!h.can_undo() && !h.can_redo());
     }
 
     #[test]

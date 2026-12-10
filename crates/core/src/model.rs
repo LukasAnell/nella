@@ -284,6 +284,13 @@ impl MapGraph {
     /// Removes a key point and returns it, or `None` if the map has no such
     /// node, or the node no such key point.
     pub fn remove_key_point(&mut self, node: Uuid, point: Uuid) -> Option<KeyPoint> {
+        self.take_key_point(node, point).map(|(_, k)| k)
+    }
+
+    /// Like [`remove_key_point`](Self::remove_key_point), but also returns
+    /// the key point's position, for
+    /// [`restore_key_point`](Self::restore_key_point).
+    pub(crate) fn take_key_point(&mut self, node: Uuid, point: Uuid) -> Option<(usize, KeyPoint)> {
         let index = self
             .node(node)?
             .key_points
@@ -291,7 +298,29 @@ impl MapGraph {
             .position(|k| k.id == point)?;
         let mut removed = None;
         self.edit_node(node, |n| removed = Some(n.key_points.remove(index)));
-        removed
+        removed.map(|k| (index, k))
+    }
+
+    /// Puts back a key point at `index` (or at the end, if the list is
+    /// shorter), unless its ID is used. `created` is kept, `updated` is set
+    /// to now. A node that isn't in the map is reported as
+    /// [`LoadError::WrongMap`] for the key point.
+    pub(crate) fn restore_key_point(
+        &mut self,
+        node: Uuid,
+        index: usize,
+        mut point: KeyPoint,
+    ) -> Result<(), LoadError> {
+        let Some(map_id) = self.node(node).map(|n| n.map_id) else {
+            return Err(LoadError::WrongMap(point.id));
+        };
+        self.check_new_record(point.id, map_id)?;
+        self.edit_node(node, |n| {
+            point.updated = n.updated;
+            let at = index.min(n.key_points.len());
+            n.key_points.insert(at, point);
+        });
+        Ok(())
     }
 
     /// Returns `false` if the map has no such node.
@@ -1008,6 +1037,52 @@ mod tests {
         assert_eq!(removed.node.key_points.len(), 2);
         g.restore_node(removed).unwrap();
         assert_eq!(g.without_updated(), before);
+    }
+
+    #[test]
+    fn restoring_a_key_point_puts_it_back_in_place() {
+        let (mut g, ids) = map_with(&["a"]);
+        let points: Vec<Uuid> = ["one", "two", "three"]
+            .iter()
+            .map(|t| g.add_key_point(ids[0], *t).unwrap())
+            .collect();
+        let before = g.without_updated();
+        let (index, point) = g.take_key_point(ids[0], points[1]).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(texts(&g, ids[0]), ["one", "three"]);
+        g.restore_key_point(ids[0], index, point.clone()).unwrap();
+        assert_eq!(g.without_updated(), before);
+        assert_eq!(
+            g.restore_key_point(ids[0], index, point.clone()),
+            Err(LoadError::DuplicateId(point.id))
+        );
+    }
+
+    #[test]
+    fn restoring_a_key_point_keeps_created_and_bumps_updated() {
+        let (mut g, ids) = map_with(&["a"]);
+        let id = g.add_key_point(ids[0], "one").unwrap();
+        let (index, mut point) = g.take_key_point(ids[0], id).unwrap();
+        let created = point.created;
+        point.updated = 1;
+        g.restore_key_point(ids[0], index, point).unwrap();
+        let back = &g.node(ids[0]).unwrap().key_points[0];
+        assert_eq!(back.created, created);
+        assert!(back.updated > 1);
+    }
+
+    #[test]
+    fn restoring_a_key_point_to_a_missing_node_is_refused() {
+        let (mut g, ids) = map_with(&["a"]);
+        let id = g.add_key_point(ids[0], "one").unwrap();
+        let (index, point) = g.take_key_point(ids[0], id).unwrap();
+        let missing = Uuid::now_v7();
+        let before = g.clone();
+        assert_eq!(
+            g.restore_key_point(missing, index, point),
+            Err(LoadError::WrongMap(id))
+        );
+        assert_eq!(g, before);
     }
 
     #[test]
