@@ -39,6 +39,18 @@ pub(super) fn blockers(open: &OpenMap, node: Uuid) -> Option<String> {
     Some(titles(open, &standing.blocked_by))
 }
 
+/// The titles of the prerequisites that lock concept `node`, as "Vectors,
+/// Matrices"; `None` unless it is locked. An at-risk concept is left out: it
+/// blocks nothing and a review of it asks no question.
+fn locked_by(open: &OpenMap, node: Uuid) -> Option<String> {
+    let state = open.standings().get(&node)?.state;
+    if state == State::Locked {
+        blockers(open, node)
+    } else {
+        None
+    }
+}
+
 /// The titles of concepts `ids`, as "Vectors, Matrices".
 fn titles(open: &OpenMap, ids: &[Uuid]) -> String {
     ids.iter()
@@ -285,11 +297,25 @@ impl Editor {
             .collect();
         follow.sort_by_key(|&(.., overdue)| std::cmp::Reverse(overdue));
 
+        // Why a concept in the list is locked, by concept ID. The follow-up
+        // cards are not about the concept as a whole, so they get none.
+        let locks: HashMap<Uuid, String> = due
+            .iter()
+            .map(|(id, ..)| *id)
+            .chain(pulled.iter().map(|(id, ..)| *id))
+            .chain(new.iter().map(|(id, _)| *id))
+            .filter_map(|id| locked_by(open, id).map(|names| (id, names)))
+            .collect();
+
         let editor = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let muted = cx.theme().muted_foreground;
             let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
             let row = |ix: usize, id: Uuid, title: &str, note: String| {
+                let note = match locks.get(&id) {
+                    Some(names) => format!("{note} · locked: pass {names} first"),
+                    None => note,
+                };
                 let editor = editor.clone();
                 h_flex()
                     .gap_2()
