@@ -11,6 +11,7 @@ use crate::model::MapGraph;
 
 pub mod csv;
 pub mod json;
+pub mod outline;
 
 /// Places every concept with [`layout`], for formats that carry no
 /// positions. A valid map has no cycles, so the layout can't fail; if it
