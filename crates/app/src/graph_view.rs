@@ -14,6 +14,9 @@ use nella_core::model::{MapGraph, Node};
 /// Node size in graph units; the same as `layout::Spacing::default()`.
 pub const NODE_W: f32 = 140.;
 pub const NODE_H: f32 = 36.;
+/// Space between a title and the node's sides, in graph units; longer
+/// titles are cut off with "…".
+const TITLE_PADDING: f32 = 8.;
 const ARROW: f32 = 8.;
 /// Radius of the link handle on a hovered concept, in graph units.
 const HANDLE_R: f32 = 5.;
@@ -393,7 +396,9 @@ impl Scene {
                 BorderStyle::Solid,
             ));
 
-            let title = self.titles[i].clone();
+            // One line: imported titles may contain line breaks, which
+            // `shape_line` doesn't accept.
+            let title: SharedString = self.titles[i].replace(['\r', '\n'], " ").into();
             let run = TextRun {
                 len: title.len(),
                 font: font.clone(),
@@ -402,9 +407,24 @@ impl Scene {
                 underline: None,
                 strikethrough: None,
             };
-            let shaped = window
-                .text_system()
-                .shape_line(title, px(font_size), &[run], None);
+            let runs = [run];
+            let max_width = px((NODE_W - 2. * TITLE_PADDING) * z);
+            let mut shaped =
+                window
+                    .text_system()
+                    .shape_line(title.clone(), px(font_size), &runs, None);
+            // Shape first and cut only what doesn't fit: the cut is estimated
+            // from character widths, which overestimates (as in GPUI's own
+            // text element).
+            if shaped.width() > max_width {
+                let (cut, cut_runs) = cx
+                    .text_system()
+                    .line_wrapper(font.clone(), px(font_size))
+                    .truncate_line(title, max_width, "…", &runs, TruncateFrom::End);
+                shaped = window
+                    .text_system()
+                    .shape_line(cut, px(font_size), &cut_runs, None);
+            }
             let text_origin = point(
                 px(f32::from(node_origin.x) + (NODE_W * z - f32::from(shaped.width())) / 2.),
                 px(f32::from(node_origin.y) + (NODE_H * z - line_height) / 2.),
