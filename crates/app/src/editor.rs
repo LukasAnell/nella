@@ -22,8 +22,10 @@ use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
 
+mod detail;
 mod files;
 
+use detail::Detail;
 use files::ExportFormat;
 
 /// Title of a concept that has just been added.
@@ -141,6 +143,9 @@ struct OpenMap {
     selected: Selection,
     drag: Option<Drag>,
     renaming: Option<Renaming>,
+    /// The panel for the one selected concept; kept in step with the map
+    /// by `Editor::sync_detail`.
+    detail: Option<Detail>,
     /// Where the canvas was last right-clicked (graph units), for the
     /// menu's "Add concept here".
     menu_at: Pos,
@@ -159,6 +164,7 @@ impl OpenMap {
             selected: Selection::default(),
             drag: None,
             renaming: None,
+            detail: None,
             menu_at: (0., 0.),
             layout_task: None,
         }
@@ -1225,65 +1231,75 @@ impl Editor {
                     )),
             )
             .child(
-                div()
-                    .id("graph-canvas")
-                    .key_context(CANVAS_CONTEXT)
-                    .track_focus(&self.canvas_focus)
-                    .relative()
+                h_flex()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .on_action(cx.listener(Self::delete_action))
-                    .on_action(cx.listener(Self::select_all_action))
-                    .on_action(cx.listener(Self::undo_action))
-                    .on_action(cx.listener(Self::redo_action))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_right_down))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
-                    .on_mouse_move(cx.listener(Self::canvas_mouse_move))
-                    .on_hover(cx.listener(Self::canvas_hover))
-                    .on_scroll(cx.listener(Self::canvas_scroll))
                     .child(
-                        canvas(
-                            move |bounds, _, _| canvas_bounds.set(bounds),
-                            move |bounds, (), window, cx| {
-                                // Keep nodes panned past the edge off the header.
-                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                    scene.paint(bounds, window, cx)
-                                });
-                                let moved = editor.clone();
-                                window.on_mouse_event(
-                                    move |event: &MouseMoveEvent, phase, window, cx| {
-                                        if phase.bubble() {
-                                            moved
-                                                .update(cx, |this, cx| {
-                                                    this.drag_moved(event, window, cx)
-                                                })
-                                                .ok();
-                                        }
+                        div()
+                            .id("graph-canvas")
+                            .key_context(CANVAS_CONTEXT)
+                            .track_focus(&self.canvas_focus)
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .on_action(cx.listener(Self::delete_action))
+                            .on_action(cx.listener(Self::select_all_action))
+                            .on_action(cx.listener(Self::undo_action))
+                            .on_action(cx.listener(Self::redo_action))
+                            .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_right_down))
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
+                            .on_mouse_move(cx.listener(Self::canvas_mouse_move))
+                            .on_hover(cx.listener(Self::canvas_hover))
+                            .on_scroll(cx.listener(Self::canvas_scroll))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| canvas_bounds.set(bounds),
+                                    move |bounds, (), window, cx| {
+                                        // Keep nodes panned past the edge off the header.
+                                        window.with_content_mask(
+                                            Some(ContentMask { bounds }),
+                                            |window| scene.paint(bounds, window, cx),
+                                        );
+                                        let moved = editor.clone();
+                                        window.on_mouse_event(
+                                            move |event: &MouseMoveEvent, phase, window, cx| {
+                                                if phase.bubble() {
+                                                    moved
+                                                        .update(cx, |this, cx| {
+                                                            this.drag_moved(event, window, cx)
+                                                        })
+                                                        .ok();
+                                                }
+                                            },
+                                        );
+                                        window.on_mouse_event(
+                                            move |event: &MouseUpEvent, phase, window, cx| {
+                                                if phase.bubble() {
+                                                    editor
+                                                        .update(cx, |this, cx| {
+                                                            this.drag_ended(event, window, cx)
+                                                        })
+                                                        .ok();
+                                                }
+                                            },
+                                        );
                                     },
-                                );
-                                window.on_mouse_event(
-                                    move |event: &MouseUpEvent, phase, window, cx| {
-                                        if phase.bubble() {
-                                            editor
-                                                .update(cx, |this, cx| {
-                                                    this.drag_ended(event, window, cx)
-                                                })
-                                                .ok();
-                                        }
-                                    },
-                                );
-                            },
-                        )
-                        .size_full(),
+                                )
+                                .size_full(),
+                            )
+                            .children(self.rename_field(open, cx))
+                            // Built after `canvas_right_down` has selected what was
+                            // clicked (the menu is built a frame later).
+                            .context_menu(move |menu, _, cx| match menu_editor.upgrade() {
+                                Some(editor) => {
+                                    editor.read(cx).canvas_menu(menu, menu_editor.clone())
+                                }
+                                None => menu,
+                            }),
                     )
-                    .children(self.rename_field(open, cx))
-                    // Built after `canvas_right_down` has selected what was
-                    // clicked (the menu is built a frame later).
-                    .context_menu(move |menu, _, cx| match menu_editor.upgrade() {
-                        Some(editor) => editor.read(cx).canvas_menu(menu, menu_editor.clone()),
-                        None => menu,
-                    }),
+                    .children(self.detail_panel(open, cx)),
             )
     }
 }
@@ -1297,7 +1313,8 @@ fn report(window: &mut Window, cx: &mut App, note: impl Into<Notification>) {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_detail(window, cx);
         let open_id = self.open.as_ref().map(|m| m.graph.map().id);
         let editor = cx.entity().downgrade();
         let items: Vec<SidebarMenuItem> = self
