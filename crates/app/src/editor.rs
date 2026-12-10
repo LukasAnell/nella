@@ -8,7 +8,9 @@ use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
@@ -40,7 +42,11 @@ actions!(
     nella,
     [
         /// Deletes the selected concept (with its links) or link.
-        DeleteSelection
+        DeleteSelection,
+        /// Undoes the last change to the open map.
+        UndoEdit,
+        /// Redoes the last undone change.
+        RedoEdit,
     ]
 );
 
@@ -52,6 +58,9 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("delete", DeleteSelection, Some(CANVAS_CONTEXT)),
         KeyBinding::new("backspace", DeleteSelection, Some(CANVAS_CONTEXT)),
+        KeyBinding::new("ctrl-z", UndoEdit, Some(CANVAS_CONTEXT)),
+        KeyBinding::new("ctrl-shift-z", RedoEdit, Some(CANVAS_CONTEXT)),
+        KeyBinding::new("ctrl-y", RedoEdit, Some(CANVAS_CONTEXT)),
     ]);
 }
 
@@ -498,6 +507,61 @@ impl Editor {
         self.delete_selection(window, cx);
     }
 
+    fn undo_action(&mut self, _: &UndoEdit, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_history(true, window, cx);
+    }
+
+    fn redo_action(&mut self, _: &RedoEdit, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_history(false, window, cx);
+    }
+
+    /// Undoes (or redoes) one step of the open map and saves. An open title
+    /// field is finished first; nothing happens mid-drag. Selection, hover
+    /// and rename are dropped if what they point at is gone. Undoing a map
+    /// rename also updates the sidebar.
+    fn step_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.drag.is_some() {
+            return;
+        }
+        let name_before = open.graph.map().name.clone();
+        let result = if undo {
+            open.history.undo(&mut open.graph)
+        } else {
+            open.history.redo(&mut open.graph)
+        };
+        match result {
+            Ok(true) => {
+                let graph = &open.graph;
+                let exists = |selection: Selection| match selection {
+                    Selection::Node(id) => graph.node(id).is_some(),
+                    Selection::Link(id) => graph.edges().iter().any(|e| e.id == id),
+                };
+                open.selected = open.selected.filter(|&s| exists(s));
+                open.hovered = open.hovered.filter(|&id| graph.node(id).is_some());
+                let renamed = graph.map().name != name_before;
+                self.save_open(window, cx);
+                if renamed {
+                    self.load_list(window, cx);
+                }
+            }
+            // Nothing to undo or redo.
+            Ok(false) => {}
+            Err(e) => {
+                let what = if undo { "undo" } else { "redo" };
+                report(
+                    window,
+                    cx,
+                    format!("Couldn't {what} (the undo history was cleared): {e}"),
+                );
+            }
+        }
+        cx.notify();
+    }
+
     /// Right button down on the canvas: selects what's under the pointer
     /// (or nothing), so the menu that opens next offers the right items.
     fn canvas_right_down(
@@ -854,6 +918,24 @@ impl Editor {
                     .child(div().text_sm().text_color(muted).child(summary))
                     .child(div().flex_1())
                     .child(
+                        Button::new("undo")
+                            .ghost()
+                            .label("Undo")
+                            .disabled(!open.history.can_undo())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.step_history(true, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("redo")
+                            .ghost()
+                            .label("Redo")
+                            .disabled(!open.history.can_redo())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.step_history(false, window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("add-concept")
                             .ghost()
                             .label("Add concept")
@@ -878,6 +960,8 @@ impl Editor {
                     .w_full()
                     .overflow_hidden()
                     .on_action(cx.listener(Self::delete_action))
+                    .on_action(cx.listener(Self::undo_action))
+                    .on_action(cx.listener(Self::redo_action))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_right_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
                     .on_mouse_move(cx.listener(Self::canvas_mouse_move))
