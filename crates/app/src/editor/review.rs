@@ -9,7 +9,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
@@ -38,6 +38,9 @@ pub(super) struct Reviewing {
     answer: Entity<TextareaState>,
     /// One per key point of `node`; `None` until you mark it.
     marks: Vec<Option<Mark>>,
+    /// One field per key point of `node` for what was wrong; shown, and
+    /// saved, only while that key point is marked ⚠.
+    notes: Vec<Entity<InputState>>,
     /// The rating you picked; `None` means take the suggestion.
     rating: Option<Rating>,
     /// "I don't know where to start" was pressed.
@@ -195,6 +198,16 @@ impl Editor {
                 .placeholder("Explain it from memory…")
         });
         answer.update(cx, |state, cx| state.focus(window, cx));
+        let notes = node
+            .key_points
+            .iter()
+            .map(|_| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("What did you say that was wrong? (optional)")
+                })
+            })
+            .collect();
         open.selected = Selection::node(id);
         let deadline = timer_minutes
             .map(|minutes| Instant::now() + Duration::from_secs(u64::from(minutes) * 60));
@@ -218,6 +231,7 @@ impl Editor {
         });
         open.review = Some(Reviewing {
             marks: vec![None; node.key_points.len()],
+            notes,
             node,
             started: now_millis(),
             stage: Stage::Explain,
@@ -327,6 +341,12 @@ impl Editor {
             return;
         };
         let answer = review.answer.read(cx).value().to_string();
+        // Only the notes of ⚠ marks are kept; the record drops the rest.
+        let notes: Vec<Option<String>> = review
+            .notes
+            .iter()
+            .map(|note| Some(note.read(cx).value().to_string()))
+            .collect();
         let record = match Review::new(
             &review.node,
             review.started,
@@ -334,7 +354,9 @@ impl Editor {
             review.gave_up,
             &marks,
             rating,
-        ) {
+        )
+        .and_then(|record| record.with_notes(&notes))
+        {
             Ok(record) => record,
             Err(e) => {
                 report(window, cx, format!("Couldn't save the review: {e}."));
@@ -503,12 +525,20 @@ impl Editor {
                     }
                 },
             ));
-            h_flex()
-                .gap_2()
-                .items_start()
-                .justify_between()
-                .child(div().flex_1().child(SharedString::from(point.text.clone())))
-                .child(buttons)
+            // A ⚠ mark asks what was wrong, in a line of its own; the
+            // follow-up card quotes it.
+            let note = (marked == Some(Mark::Wrong)).then(|| Input::new(&review.notes[i]).small());
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .justify_between()
+                        .child(div().flex_1().child(SharedString::from(point.text.clone())))
+                        .child(buttons),
+                )
+                .children(note)
         });
 
         let suggestion = match (review.gave_up, review.suggested()) {
