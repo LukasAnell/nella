@@ -16,7 +16,8 @@ Maps are saved automatically to `~/.local/share/nella/nella.db`.
 
 ## Usage
 
-A map is a set of concepts joined by links. A link points from a prerequisite to the concept that needs it; cycles are not allowed.
+A map is a set of concepts joined by links.
+A link points from a prerequisite to the concept that needs it; cycles are not allowed.
 
 | Action      | How                                                |
 | ----------- | -------------------------------------------------- |
@@ -30,7 +31,12 @@ A map is a set of concepts joined by links. A link points from a prerequisite to
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y                    |
 | Select all  | Ctrl+A                                             |
 
-Shortcuts work when the canvas has focus. The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map** and **Import…**.
+Shortcuts work when the canvas has focus.
+The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map** and **Import…**.
+
+Select one concept and a panel opens on the right.
+There you write the concept's **reference** (a short explanation) and its **key points** (the checklist a review will be graded against). Changes are saved as you type, and the header's **Undo** / **Redo** cover them.
+Inside a panel field, Ctrl+Z undoes only that field's typing.
 
 ## Import and export
 
