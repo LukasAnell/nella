@@ -18,6 +18,22 @@ pub const NODE_H: f32 = 36.;
 /// Space between a title and the node's sides, in graph units; longer
 /// titles are cut off with "…".
 const TITLE_PADDING: f32 = 8.;
+/// How much of its colour a title keeps at the lowest recall (1 = not
+/// faded). Only the title fades: a node's fill is just 1.15 to 1.3 times
+/// lighter than the canvas, so fading it would show nothing, and a title
+/// below 0.6 gets hard to read in every theme.
+const FADE_FLOOR: f32 = 0.6;
+
+/// How strongly a title is drawn for a concept you can recall with chance
+/// `recall` (0 to 1): fully at 100%, down to [`FADE_FLOOR`] at 50% and
+/// below. A just-due concept (about 90%) is barely faded.
+fn fade(recall: f32) -> f32 {
+    if recall.is_nan() {
+        return 1.;
+    }
+    let share = ((recall - 0.5) / 0.5).clamp(0., 1.);
+    FADE_FLOOR + (1. - FADE_FLOOR) * share
+}
 const ARROW: f32 = 8.;
 /// Radius of the link handles (on the hovered or selected concept), in graph
 /// units.
@@ -233,6 +249,9 @@ pub struct Marks<'a> {
     /// Concepts with a follow-up card still to clear: drawn with a dot in
     /// the corner. Says nothing about the lock.
     pub shaky: &'a HashSet<Uuid>,
+    /// The chance, 0 to 1, of recalling each reviewed concept now: its title
+    /// fades with it. One missing here (never reviewed) isn't faded.
+    pub recall: &'a HashMap<Uuid, f32>,
     pub hovered: Option<Uuid>,
     /// The selected concepts.
     pub selected: &'a HashSet<Uuid>,
@@ -297,6 +316,9 @@ pub struct Scene {
     states: Vec<State>,
     /// Per node, in `positions` order: has a follow-up card to clear.
     shaky: Vec<bool>,
+    /// Per node, in `positions` order: how strongly the title is drawn
+    /// (1 = fully), from the recall estimate.
+    fade: Vec<f32>,
     /// Index into `edges`.
     selected_link: Option<usize>,
     handles: Vec<usize>,
@@ -361,6 +383,11 @@ impl Scene {
                 .nodes()
                 .iter()
                 .map(|n| marks.shaky.contains(&n.id))
+                .collect(),
+            fade: graph
+                .nodes()
+                .iter()
+                .map(|n| marks.recall.get(&n.id).map_or(1., |&recall| fade(recall)))
                 .collect(),
             selected_link,
             handles: marks
@@ -502,10 +529,14 @@ impl Scene {
                 } else {
                     BorderStyle::Solid
                 };
+            // A locked concept is already dim, and the one under the pointer
+            // or selected is being looked at: neither fades with recall.
             let text_color = if state == State::Locked {
                 self.colors.edge
-            } else {
+            } else if active(i) {
                 self.colors.text
+            } else {
+                self.colors.text.opacity(self.fade[i])
             };
             window.paint_quad(quad(
                 node_bounds,
@@ -649,6 +680,42 @@ impl Scene {
                 self.colors.background,
                 BorderStyle::Solid,
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `use super::*`: that would bring in gpui's own `test` macro (through
+    // `gpui_kit::*`), which then takes the place of `#[test]`.
+    use super::{FADE_FLOOR, fade};
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn a_title_fades_from_full_at_certain_recall_to_the_floor_at_half() {
+        assert!(near(fade(1.), 1.));
+        assert!(near(fade(0.5), FADE_FLOOR));
+        assert!(near(fade(0.75), (1. + FADE_FLOOR) / 2.));
+    }
+
+    #[test]
+    fn recall_outside_the_range_is_cut_to_it_and_nonsense_is_not_faded() {
+        assert!(near(fade(1.2), 1.));
+        assert!(near(fade(0.), FADE_FLOOR));
+        assert!(near(fade(-3.), FADE_FLOOR));
+        assert!(near(fade(f32::NAN), 1.));
+    }
+
+    #[test]
+    fn a_lower_recall_never_looks_stronger() {
+        let mut last = 0.;
+        for step in 0..=100 {
+            let now = fade(step as f32 / 100.);
+            assert!(now >= last);
+            last = now;
         }
     }
 }

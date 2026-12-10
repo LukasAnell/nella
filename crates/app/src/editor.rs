@@ -18,7 +18,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
 use nella_core::layout::{self, LayoutError, Spacing};
-use nella_core::model::{EdgeKind, Map, MapGraph};
+use nella_core::model::{EdgeKind, Map, MapGraph, now_millis};
 use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
 use nella_core::skill_tree::{self, Standing};
@@ -1234,9 +1234,19 @@ impl Editor {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let standings = open.standings();
         let shaky = nella_core::card::shaky(&open.follow_ups);
+        // The titles of reviewed concepts fade with their recall. It is worked
+        // out here, so it is as old as the last redraw (like the Due count).
+        let now = now_millis();
+        let recall: HashMap<Uuid, f32> = open
+            .cards
+            .iter()
+            .flatten()
+            .map(|(&id, card)| (id, self.scheduler.recall(card, now)))
+            .collect();
         let marks = Marks {
             standings: &standings,
             shaky: &shaky,
+            recall: &recall,
             hovered: open.hovered,
             selected: &open.selected.nodes,
             selected_link: open.selected.link,
