@@ -214,6 +214,7 @@ mod tests {
                 key_point_id: Uuid::now_v7(),
                 text: String::new(),
                 mark,
+                note: None,
             })
             .collect();
         r

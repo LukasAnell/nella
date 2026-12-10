@@ -95,6 +95,8 @@ CREATE TABLE review_marks (
     PRIMARY KEY (review_id, position)
 ) STRICT;
 "#,
+    // 5: what was written about a ⚠ mark.
+    "ALTER TABLE review_marks ADD COLUMN note TEXT;",
 ];
 
 #[derive(Debug)]
@@ -554,14 +556,15 @@ impl Store {
         )?;
         for (position, mark) in review.marks.iter().enumerate() {
             tx.execute(
-                "INSERT INTO review_marks (review_id, position, key_point_id, text, mark)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO review_marks (review_id, position, key_point_id, text, mark, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     review.id.as_bytes(),
                     position as i64,
                     mark.key_point_id.as_bytes(),
                     mark.text,
                     mark.mark,
+                    mark.note,
                 ],
             )?;
         }
@@ -609,7 +612,7 @@ impl Store {
 
         // `position` keeps each review's marks in checklist order.
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT m.review_id, m.key_point_id, m.text, m.mark
+            "SELECT m.review_id, m.key_point_id, m.text, m.mark, m.note
              FROM review_marks m JOIN reviews r ON r.id = m.review_id
              WHERE r.{column} = ?1 ORDER BY m.position"
         ))?;
@@ -621,6 +624,7 @@ impl Store {
                     key_point_id: uuid(row, 1)?,
                     text: row.get(2)?,
                     mark: row.get(3)?,
+                    note: row.get(4)?,
                 },
             ))
         })?;
@@ -1111,6 +1115,64 @@ mod tests {
             store.reviews_for_node(review.node_id).unwrap(),
             vec![review]
         );
+    }
+
+    #[test]
+    fn a_note_on_a_wrong_mark_loads_back() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let review = review_of(&g, &[Mark::Covered, Mark::Wrong], Rating::Again)
+            .with_notes(&[None, Some("mixed up rows and columns".into())])
+            .unwrap();
+        store.add_review(&review).unwrap();
+
+        let back = store.reviews_for_node(review.node_id).unwrap();
+        assert_eq!(back[0].marks[0].note, None);
+        assert_eq!(
+            back[0].marks[1].note.as_deref(),
+            Some("mixed up rows and columns")
+        );
+        assert_eq!(back, vec![review]);
+    }
+
+    /// A database at schema step 4 has marks without notes: opening it adds
+    /// the column and the old marks read back with no note.
+    #[test]
+    fn old_marks_gain_an_empty_note() {
+        let db = TempDb::new();
+        let (map_id, node_id, review_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        {
+            let conn = Connection::open(&db.0).unwrap();
+            for step in &MIGRATIONS[..4] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 4).unwrap();
+            conn.execute(
+                "INSERT INTO maps (id, name, created, updated) VALUES (?1, 'Old', 1, 1)",
+                params![map_id.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reviews
+                     (id, map_id, node_id, started, finished, answer, gave_up, rating, created, updated)
+                 VALUES (?1, ?2, ?3, 1, 2, 'old answer', 0, 1, 2, 2)",
+                params![review_id.as_bytes(), map_id.as_bytes(), node_id.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO review_marks (review_id, position, key_point_id, text, mark)
+                 VALUES (?1, 0, ?2, 'a point', 'wrong')",
+                params![review_id.as_bytes(), Uuid::now_v7().as_bytes()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db.0).unwrap();
+        let reviews = store.reviews_for_node(node_id).unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].marks.len(), 1);
+        assert_eq!(reviews[0].marks[0].mark, Mark::Wrong);
+        assert_eq!(reviews[0].marks[0].note, None);
     }
 
     #[test]

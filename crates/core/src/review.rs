@@ -80,6 +80,9 @@ pub struct ReviewMark {
     pub key_point_id: Uuid,
     pub text: String,
     pub mark: Mark,
+    /// For a ⚠ mark: one line on what was said that was wrong. `None` if
+    /// none was written, and always `None` for the other marks.
+    pub note: Option<String>,
 }
 
 /// A finished review. Saved once and never changed.
@@ -166,11 +169,32 @@ impl Review {
                     key_point_id: point.id,
                     text: point.text.clone(),
                     mark,
+                    note: None,
                 })
                 .collect(),
             created: now,
             updated: now,
         })
+    }
+
+    /// The review with what you wrote about each ⚠ mark: one entry per
+    /// mark, in the same order. A note is trimmed and kept only on a ⚠
+    /// mark; a blank note, or a note on any other mark, is dropped.
+    pub fn with_notes(mut self, notes: &[Option<String>]) -> Result<Self, ReviewError> {
+        if notes.len() != self.marks.len() {
+            return Err(ReviewError::MarkCount {
+                expected: self.marks.len(),
+                got: notes.len(),
+            });
+        }
+        for (mark, note) in self.marks.iter_mut().zip(notes) {
+            mark.note = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| mark.mark == Mark::Wrong && !n.is_empty())
+                .map(str::to_owned);
+        }
+        Ok(self)
     }
 }
 
@@ -245,6 +269,41 @@ mod tests {
         assert_eq!(review.marks[0].mark, Covered);
         assert_eq!(review.marks[1].key_point_id, node.key_points[1].id);
         assert_eq!(review.marks[1].mark, Missed);
+    }
+
+    #[test]
+    fn notes_are_kept_only_on_wrong_marks_and_trimmed() {
+        let node = concept();
+        let review = Review::new(&node, 0, "", false, &[Covered, Wrong], Rating::Again)
+            .unwrap()
+            .with_notes(&[Some("ignored".into()), Some("  mixed up rows  ".into())])
+            .unwrap();
+        assert_eq!(review.marks[0].note, None);
+        assert_eq!(review.marks[1].note.as_deref(), Some("mixed up rows"));
+    }
+
+    #[test]
+    fn a_blank_note_is_dropped() {
+        let node = concept();
+        let review = Review::new(&node, 0, "", false, &[Wrong, Wrong], Rating::Again)
+            .unwrap()
+            .with_notes(&[Some("   ".into()), None])
+            .unwrap();
+        assert_eq!(review.marks[0].note, None);
+        assert_eq!(review.marks[1].note, None);
+    }
+
+    #[test]
+    fn notes_need_one_entry_per_mark() {
+        let node = concept();
+        let review = Review::new(&node, 0, "", false, &[Wrong, Wrong], Rating::Again).unwrap();
+        assert_eq!(
+            review.with_notes(&[None]),
+            Err(ReviewError::MarkCount {
+                expected: 2,
+                got: 1
+            })
+        );
     }
 
     #[test]

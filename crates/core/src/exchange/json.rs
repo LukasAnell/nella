@@ -17,8 +17,9 @@ const FORMAT: &str = "nella-map";
 /// added each concept's `reference` and `key_points`; version 1 files are
 /// still read, with those left empty. Version 3 added `reference_locked`;
 /// older files are read with every reference unlocked. Version 4 added the
-/// top-level `reviews` list; older files are read with no reviews.
-const VERSION: u32 = 4;
+/// top-level `reviews` list; older files are read with no reviews. Version 5
+/// added each ⚠ mark's `note`; older files are read with no notes.
+const VERSION: u32 = 5;
 
 /// Why a file couldn't be imported.
 #[derive(Debug)]
@@ -169,6 +170,9 @@ struct MarkRecord {
     key_point: Uuid,
     text: String,
     mark: MarkName,
+    /// What was written about a ⚠ mark. Missing in files before version 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -314,6 +318,7 @@ pub fn export_with_reviews(graph: &MapGraph, reviews: &[Review]) -> String {
                         key_point: m.key_point_id,
                         text: m.text.clone(),
                         mark: m.mark.into(),
+                        note: m.note.clone(),
                     })
                     .collect(),
                 created: r.created,
@@ -423,6 +428,7 @@ pub fn import_with_reviews(text: &str) -> Result<(MapGraph, Vec<Review>), Import
                     key_point_id: m.key_point,
                     text: m.text,
                     mark: m.mark.into(),
+                    note: m.note,
                 })
                 .collect(),
             created: r.created,
@@ -482,7 +488,7 @@ mod tests {
     fn file_names_its_format_and_version() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["format"], "nella-map");
-        assert_eq!(value["version"], 4);
+        assert_eq!(value["version"], 5);
         assert_eq!(value["concepts"][0]["reference_locked"], false);
         assert_eq!(value["concepts"][1]["reference_locked"], true);
         assert_eq!(value["links"][0]["kind"], "requires");
@@ -511,8 +517,8 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
-        let text = r#"{"format": "nella-map", "version": 5, "something": "new"}"#;
-        assert!(matches!(import(text), Err(ImportError::NewerVersion(5))));
+        let text = r#"{"format": "nella-map", "version": 6, "something": "new"}"#;
+        assert!(matches!(import(text), Err(ImportError::NewerVersion(6))));
     }
 
     #[test]
@@ -648,6 +654,8 @@ mod tests {
             &[Covered, Wrong],
             Rating::Again,
         )
+        .unwrap()
+        .with_notes(&[None, Some("thought it was columns × rows".into())])
         .unwrap();
         first.finished = 1_000;
         let mut second =
@@ -683,6 +691,30 @@ mod tests {
             "Columns are \"images\" of the basis"
         );
         assert_eq!(value["reviews"][1]["gave_up"], true);
+        // Only a mark with a note has the field.
+        assert_eq!(first["marks"][1]["note"], "thought it was columns × rows");
+        assert!(first["marks"][0].get("note").is_none());
+    }
+
+    /// A file written before notes: version 4, no `note` on any mark.
+    #[test]
+    fn version_4_file_is_read_without_notes() {
+        let g = sample();
+        let mut value: Value =
+            serde_json::from_str(&export_with_reviews(&g, &sample_reviews(&g))).unwrap();
+        value["version"] = json!(4);
+        for review in value["reviews"].as_array_mut().unwrap() {
+            for mark in review["marks"].as_array_mut().unwrap() {
+                mark.as_object_mut().unwrap().remove("note");
+            }
+        }
+        let (_, reviews) = import_with_reviews(&value.to_string()).unwrap();
+        assert!(
+            reviews
+                .iter()
+                .flat_map(|r| &r.marks)
+                .all(|m| m.note.is_none())
+        );
     }
 
     #[test]
