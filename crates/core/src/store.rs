@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use uuid::Uuid;
 
 use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Node};
+use crate::review::{Mark, Rating, Review, ReviewMark};
 
 /// Schema steps, oldest first; `PRAGMA user_version` counts how many have
 /// run. Never change a step once it has shipped — append a new one.
@@ -65,6 +66,34 @@ CREATE INDEX key_points_node ON key_points(node_id);
 "#,
     r#"
 ALTER TABLE nodes ADD COLUMN reference_locked INTEGER NOT NULL DEFAULT 0;
+"#,
+    // `node_id` and `key_point_id` have no foreign key on purpose: deleting a
+    // concept or a key point (and undoing it) must not wipe the history.
+    // Deleting the map still deletes its reviews.
+    r#"
+CREATE TABLE reviews (
+    id       BLOB    NOT NULL PRIMARY KEY,
+    map_id   BLOB    NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
+    node_id  BLOB    NOT NULL,
+    started  INTEGER NOT NULL,
+    finished INTEGER NOT NULL,
+    answer   TEXT    NOT NULL,
+    gave_up  INTEGER NOT NULL,
+    rating   INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 4),
+    created  INTEGER NOT NULL,
+    updated  INTEGER NOT NULL
+) STRICT;
+CREATE INDEX reviews_map ON reviews(map_id);
+CREATE INDEX reviews_node ON reviews(node_id);
+
+CREATE TABLE review_marks (
+    review_id    BLOB    NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL,
+    key_point_id BLOB    NOT NULL,
+    text         TEXT    NOT NULL,
+    mark         TEXT    NOT NULL CHECK (mark IN ('covered', 'partial', 'missed', 'wrong')),
+    PRIMARY KEY (review_id, position)
+) STRICT;
 "#,
 ];
 
@@ -137,6 +166,53 @@ impl FromSql for EdgeKind {
                 format!("unknown edge kind {other:?}").into(),
             )),
         }
+    }
+}
+
+impl Mark {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Covered => "covered",
+            Self::Partial => "partial",
+            Self::Missed => "missed",
+            Self::Wrong => "wrong",
+        }
+    }
+}
+
+impl ToSql for Mark {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        self.as_str().to_sql()
+    }
+}
+
+impl FromSql for Mark {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "covered" => Ok(Self::Covered),
+            "partial" => Ok(Self::Partial),
+            "missed" => Ok(Self::Missed),
+            "wrong" => Ok(Self::Wrong),
+            other => Err(FromSqlError::Other(
+                format!("unknown mark {other:?}").into(),
+            )),
+        }
+    }
+}
+
+impl ToSql for Rating {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        i64::from(self.number()).to_sql()
+    }
+}
+
+impl FromSql for Rating {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let number = value.as_i64()?;
+        u8::try_from(number)
+            .ok()
+            .and_then(Rating::from_number)
+            .ok_or_else(|| FromSqlError::Other(format!("unknown rating {number}").into()))
     }
 }
 
@@ -419,6 +495,97 @@ impl Store {
             .conn
             .execute("DELETE FROM maps WHERE id = ?1", params![id.as_bytes()])?;
         Ok(deleted > 0)
+    }
+
+    /// Saves a finished review with its marks, in one transaction. Reviews
+    /// are never changed afterwards, so this only inserts: a used ID or an
+    /// unknown map is an error.
+    pub fn add_review(&mut self, review: &Review) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO reviews
+                 (id, map_id, node_id, started, finished, answer, gave_up, rating, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                review.id.as_bytes(),
+                review.map_id.as_bytes(),
+                review.node_id.as_bytes(),
+                review.started,
+                review.finished,
+                review.answer,
+                review.gave_up,
+                review.rating,
+                review.created,
+                review.updated,
+            ],
+        )?;
+        for (position, mark) in review.marks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO review_marks (review_id, position, key_point_id, text, mark)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    review.id.as_bytes(),
+                    position as i64,
+                    mark.key_point_id.as_bytes(),
+                    mark.text,
+                    mark.mark,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every review of one concept, newest first. Works for a concept that
+    /// has since been deleted.
+    pub fn reviews_for_node(&self, node_id: Uuid) -> Result<Vec<Review>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, map_id, node_id, started, finished, answer, gave_up, rating, created, updated
+             FROM reviews WHERE node_id = ?1 ORDER BY finished DESC, id DESC",
+        )?;
+        let mut reviews = stmt
+            .query_map(params![node_id.as_bytes()], |row| {
+                Ok(Review {
+                    id: uuid(row, 0)?,
+                    map_id: uuid(row, 1)?,
+                    node_id: uuid(row, 2)?,
+                    started: row.get(3)?,
+                    finished: row.get(4)?,
+                    answer: row.get(5)?,
+                    gave_up: row.get(6)?,
+                    rating: row.get(7)?,
+                    marks: Vec::new(),
+                    created: row.get(8)?,
+                    updated: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<Review>, _>>()?;
+
+        // `position` keeps each review's marks in checklist order.
+        let mut stmt = self.conn.prepare(
+            "SELECT m.review_id, m.key_point_id, m.text, m.mark
+             FROM review_marks m JOIN reviews r ON r.id = m.review_id
+             WHERE r.node_id = ?1 ORDER BY m.position",
+        )?;
+        let mut marks: HashMap<Uuid, Vec<ReviewMark>> = HashMap::new();
+        let rows = stmt.query_map(params![node_id.as_bytes()], |row| {
+            Ok((
+                uuid(row, 0)?,
+                ReviewMark {
+                    key_point_id: uuid(row, 1)?,
+                    text: row.get(2)?,
+                    mark: row.get(3)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (review_id, mark) = row?;
+            marks.entry(review_id).or_default().push(mark);
+        }
+        for review in &mut reviews {
+            review.marks = marks.remove(&review.id).unwrap_or_default();
+        }
+        Ok(reviews)
     }
 }
 
@@ -850,5 +1017,114 @@ mod tests {
         g.set_reference_locked(id, false);
         store.save_map(&g).unwrap();
         assert!(!locked(&store));
+    }
+
+    /// A review of "Matrices" (two key points) in `sample_map`.
+    fn review_of(g: &MapGraph, marks: &[Mark], rating: Rating) -> Review {
+        Review::new(&g.nodes()[1], 1, "my answer", false, marks, rating).unwrap()
+    }
+
+    #[test]
+    fn a_review_loads_back_unchanged() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let review = review_of(&g, &[Mark::Covered, Mark::Wrong], Rating::Again);
+        store.add_review(&review).unwrap();
+
+        assert_eq!(count(&store, "reviews"), 1);
+        assert_eq!(count(&store, "review_marks"), 2);
+        assert_eq!(
+            store.reviews_for_node(review.node_id).unwrap(),
+            vec![review]
+        );
+    }
+
+    #[test]
+    fn reviews_come_back_newest_first_and_per_concept() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let mut old = review_of(&g, &[Mark::Missed, Mark::Missed], Rating::Again);
+        old.finished = 1_000;
+        let mut new = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
+        new.finished = 2_000;
+        // Saved newest first, to show the order doesn't come from saving.
+        store.add_review(&new).unwrap();
+        store.add_review(&old).unwrap();
+
+        let loaded = store.reviews_for_node(new.node_id).unwrap();
+        assert_eq!(loaded, vec![new, old]);
+        assert_eq!(loaded[0].marks.len(), 2);
+        assert!(store.reviews_for_node(g.nodes()[0].id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reviews_survive_deleting_and_restoring_their_concept() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = sample_map();
+        store.save_map(&g).unwrap();
+        let review = review_of(&g, &[Mark::Partial, Mark::Covered], Rating::Hard);
+        store.add_review(&review).unwrap();
+
+        // Delete the concept and its key points, and save.
+        let node_id = review.node_id;
+        g.remove_node(node_id).unwrap();
+        store.save_map(&g).unwrap();
+        assert_eq!(store.reviews_for_node(node_id).unwrap(), vec![review]);
+    }
+
+    #[test]
+    fn deleting_a_map_deletes_its_reviews() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let review = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
+        store.add_review(&review).unwrap();
+
+        assert!(store.delete_map(g.map().id).unwrap());
+        assert_eq!(count(&store, "reviews"), 0);
+        assert_eq!(count(&store, "review_marks"), 0);
+        assert!(store.reviews_for_node(review.node_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_review_of_an_unsaved_map_or_with_a_used_id_is_refused() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        let review = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
+        // The map was never saved.
+        assert!(store.add_review(&review).is_err());
+        assert_eq!(count(&store, "reviews"), 0);
+
+        store.save_map(&g).unwrap();
+        store.add_review(&review).unwrap();
+        assert!(store.add_review(&review).is_err());
+        assert_eq!(count(&store, "reviews"), 1);
+        assert_eq!(count(&store, "review_marks"), 2);
+    }
+
+    /// A database from before reviews: opening it adds the empty tables and
+    /// keeps the maps.
+    #[test]
+    fn old_database_gains_empty_reviews() {
+        let db = TempDb::new();
+        let (map_id, node_id) = (Uuid::now_v7(), Uuid::now_v7());
+        {
+            let conn = Connection::open(&db.0).unwrap();
+            for step in &MIGRATIONS[..3] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute(
+                "INSERT INTO maps (id, name, created, updated) VALUES (?1, 'Old', 1, 1)",
+                params![map_id.as_bytes()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db.0).unwrap();
+        assert!(store.load_map(map_id).unwrap().is_some());
+        assert!(store.reviews_for_node(node_id).unwrap().is_empty());
+        assert_eq!(count(&store, "reviews"), 0);
     }
 }
