@@ -6,37 +6,17 @@
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
+use nella_core::settings::{Appearance, Palette};
 
 const NIGHT_MARKET: &str = include_str!("../themes/night-market.json");
 const TSUKIMI: &str = include_str!("../themes/tsukimi.json");
 
-/// A set of colours. Each has a light and a dark theme.
-// Tsukimi is chosen in Settings, which comes in the next step.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Palette {
-    NightMarket,
-    Tsukimi,
-}
-
-impl Palette {
-    /// The name its themes start with ("Night Market Light", …).
-    fn name(self) -> &'static str {
-        match self {
-            Palette::NightMarket => "Night Market",
-            Palette::Tsukimi => "Tsukimi",
-        }
+/// The name a palette's themes start with ("Night Market Light", …).
+fn name(palette: Palette) -> &'static str {
+    match palette {
+        Palette::NightMarket => "Night Market",
+        Palette::Tsukimi => "Tsukimi",
     }
-}
-
-/// Light or dark, or whichever the system is set to.
-// Light and Dark are chosen in Settings, which comes in the next step.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Appearance {
-    System,
-    Light,
-    Dark,
 }
 
 /// What is applied now, kept so a change of the system's appearance knows
@@ -59,19 +39,19 @@ pub fn install(cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// Switches to `palette` in `appearance`. Does nothing if the palette's
-/// themes were not installed.
-pub fn apply(palette: Palette, appearance: Appearance, cx: &mut App) {
+/// Switches to `palette` in `appearance`; for `System`, the appearance of
+/// `window` decides. Does nothing if the palette's themes were not installed.
+pub fn apply(palette: Palette, appearance: Appearance, window: &Window, cx: &mut App) {
     let registry = ThemeRegistry::global(cx);
     let find = |mode: &str| {
-        let name = SharedString::from(format!("{} {mode}", palette.name()));
+        let name = SharedString::from(format!("{} {mode}", name(palette)));
         registry.themes().get(&name).cloned()
     };
     let (Some(light), Some(dark)) = (find("Light"), find("Dark")) else {
         return;
     };
     let mode = match appearance {
-        Appearance::System => ThemeMode::from(cx.window_appearance()),
+        Appearance::System => ThemeMode::from(window.appearance()),
         Appearance::Light => ThemeMode::Light,
         Appearance::Dark => ThemeMode::Dark,
     };
@@ -92,12 +72,10 @@ pub fn follow_system(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Follows the system now and whenever it changes. Call once for the window.
-pub fn watch_system(window: &mut Window, cx: &mut App) {
-    follow_system(window, cx);
-    window
-        .observe_window_appearance(|window, cx| follow_system(window, cx))
-        .detach();
+/// Follows the system's light or dark setting whenever it changes (if that
+/// is what was chosen). Call once for the window.
+pub fn watch_system(window: &mut Window) {
+    window.observe_window_appearance(follow_system).detach();
 }
 
 #[cfg(test)]

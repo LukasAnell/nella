@@ -37,6 +37,9 @@ Two concepts have at most one link between them, of either kind.
 Shortcuts work when the canvas has focus.
 The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map**, **Import…** and, at the bottom, **Settings…**.
 
+Under **Settings…**, **Colours** picks the palette (Night Market or Tsukimi) and whether it is light, dark, or follows your desktop's light/dark setting.
+It is applied when you save.
+
 Select one concept and a panel opens on the right.
 There you write the concept's **reference** (a short explanation) and its **key points** (the checklist a review will be graded against). Changes are saved as you type, and the header's **Undo** / **Redo** cover them.
 Inside a panel field, Ctrl+Z undoes only that field's typing.

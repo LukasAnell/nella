@@ -1,7 +1,8 @@
-//! The settings dialog: the Gemini API key and model name, and the notice
-//! about what Google does with free-tier requests. The values and the file
-//! they are stored in are `nella_core::settings`; this module is the dialog
-//! and the lookup Generate uses.
+//! The settings dialog: the colours, the Gemini API key and model name, the
+//! review options, and the notice about what Google does with free-tier
+//! requests. The values and the file they are stored in are
+//! `nella_core::settings`; this module is the dialog and the lookup Generate
+//! uses.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -11,12 +12,16 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 use nella_core::schedule::Scheduler;
-use nella_core::settings::{MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT};
+use nella_core::settings::{
+    Appearance, MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT, Palette,
+};
 
 use super::{Editor, report};
+use crate::theme;
 
 /// What the dialog edits. Cloned into the field handlers and the buttons.
 #[derive(Clone)]
@@ -30,7 +35,23 @@ struct Fields {
     /// The checkbox. The dialog is rebuilt on every frame, so the state is
     /// kept here, outside the builder.
     allow_paste: Rc<Cell<bool>>,
+    /// The chosen colours and light/dark/system, kept like `allow_paste`.
+    palette: Rc<Cell<Palette>>,
+    appearance: Rc<Cell<Appearance>>,
 }
+
+/// The palettes in the order the dialog lists them, with their labels.
+const PALETTES: [(Palette, &str); 2] = [
+    (Palette::NightMarket, "Night Market"),
+    (Palette::Tsukimi, "Tsukimi"),
+];
+
+/// The appearances in the order the dialog lists them, with their labels.
+const APPEARANCES: [(Appearance, &str); 3] = [
+    (Appearance::System, "Follow the system"),
+    (Appearance::Light, "Light"),
+    (Appearance::Dark, "Dark"),
+];
 
 /// Environment variable with the Gemini API key: used when Settings has none.
 const KEY_VAR: &str = "GEMINI_API_KEY";
@@ -127,11 +148,18 @@ impl Editor {
         settings.set_allow_paste(fields.allow_paste.get());
         settings.set_review_timer_minutes(timer);
         settings.set_retention_percent(retention);
+        settings.set_look(fields.palette.get(), fields.appearance.get());
         if let Err(e) = settings.save(path) {
             report(window, cx, format!("Couldn't save the settings: {e}"));
             return false;
         }
         self.settings = settings;
+        theme::apply(
+            self.settings.palette(),
+            self.settings.appearance(),
+            window,
+            cx,
+        );
         // A new retention changes every due date: schedule again from the
         // saved reviews (`sync_cards` does it on the next frame).
         self.scheduler = Scheduler::with_retention(self.settings.desired_retention());
@@ -189,6 +217,8 @@ impl Editor {
             timer,
             retention,
             allow_paste: Rc::new(Cell::new(self.settings.allow_paste())),
+            palette: Rc::new(Cell::new(self.settings.palette())),
+            appearance: Rc::new(Cell::new(self.settings.appearance())),
         };
         // Enter in any field does the same as the Save button.
         for field in [&fields.key, &fields.model, &fields.timer, &fields.retention] {
@@ -223,12 +253,51 @@ impl Editor {
             let note = move |text: String| div().text_sm().text_color(muted).child(text);
             let (fields_for_ok, editor) = (fields.clone(), editor.clone());
             let paste_state = fields.allow_paste.clone();
+            let (palette_state, appearance_state) =
+                (fields.palette.clone(), fields.appearance.clone());
             dialog
                 .title("Settings")
                 .w(px(520.))
                 .child(
                     v_flex()
                         .gap_2()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Colours"))
+                        .child(
+                            RadioGroup::horizontal("palette")
+                                .children(PALETTES.map(|(_, label)| label))
+                                .selected_index(
+                                    PALETTES
+                                        .iter()
+                                        .position(|(palette, _)| *palette == palette_state.get()),
+                                )
+                                .on_click({
+                                    let palette_state = palette_state.clone();
+                                    move |ix, window, _| {
+                                        palette_state.set(PALETTES[*ix].0);
+                                        // The dialog is rebuilt on a redraw.
+                                        window.refresh();
+                                    }
+                                }),
+                        )
+                        .child(
+                            RadioGroup::horizontal("appearance")
+                                .children(APPEARANCES.map(|(_, label)| label))
+                                .selected_index(APPEARANCES.iter().position(|(appearance, _)| {
+                                    *appearance == appearance_state.get()
+                                }))
+                                .on_click({
+                                    let appearance_state = appearance_state.clone();
+                                    move |ix, window, _| {
+                                        appearance_state.set(APPEARANCES[*ix].0);
+                                        window.refresh();
+                                    }
+                                }),
+                        )
+                        .child(note(
+                            "Applied when you save. \"Follow the system\" switches between \
+                             light and dark with your desktop's setting."
+                                .to_string(),
+                        ))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)

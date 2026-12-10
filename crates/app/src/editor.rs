@@ -26,6 +26,7 @@ use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
 use crate::math::MathCache;
+use crate::theme;
 
 mod detail;
 mod due;
@@ -348,6 +349,7 @@ impl Editor {
             }),
             None => Settings::default(),
         };
+        theme::apply(settings.palette(), settings.appearance(), window, cx);
         let scheduler = Scheduler::with_retention(settings.desired_retention());
         let mut editor = Self {
             store,

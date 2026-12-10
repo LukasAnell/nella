@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
+use nella_core::settings::{Appearance, Palette};
 use nella_core::store::Store;
 
 use editor::Editor;
@@ -59,7 +60,6 @@ fn main() {
             if let Err(e) = theme::install(cx) {
                 eprintln!("nella: {e}");
             }
-            theme::apply(theme::Palette::NightMarket, theme::Appearance::System, cx);
             editor::bind_keys(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -70,11 +70,13 @@ fn main() {
             };
             match open_store() {
                 Ok(store) => gpui_kit::open_window(options, cx, move |window, cx| {
-                    theme::watch_system(window, cx);
-                    cx.new(|cx| Editor::new(store, settings_path(), window, cx))
+                    let editor = cx.new(|cx| Editor::new(store, settings_path(), window, cx));
+                    theme::watch_system(window);
+                    editor
                 })
                 .detach_and_log_err(cx),
-                Err(message) => gpui_kit::open_window(options, cx, move |_, cx| {
+                Err(message) => gpui_kit::open_window(options, cx, move |window, cx| {
+                    theme::apply(Palette::default(), Appearance::System, window, cx);
                     cx.new(|_| StartupError(message.into()))
                 })
                 .detach_and_log_err(cx),
