@@ -125,11 +125,10 @@ impl Settings {
     /// hand-edited value outside the accepted range reads as the nearest
     /// end of it.
     pub fn retention_percent(&self) -> Option<u32> {
-        Some(
+        (self.retention_percent != 0).then(|| {
             self.retention_percent
-                .clamp(MIN_RETENTION_PERCENT, MAX_RETENTION_PERCENT),
-        )
-        .filter(|_| self.retention_percent != 0)
+                .clamp(MIN_RETENTION_PERCENT, MAX_RETENTION_PERCENT)
+        })
     }
 
     /// Sets the retention; `None` or 0 means the default, anything else is
