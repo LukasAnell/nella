@@ -15,7 +15,10 @@ use nella_core::history::History;
 use nella_core::model::{Map, MapGraph};
 use nella_core::store::Store;
 
-use crate::graph_view::{self, Colors, Pos, Scene, Viewport};
+use crate::graph_view::{self, Colors, NODE_H, NODE_W, Pos, Scene, Viewport};
+
+/// Title of a concept that has just been added.
+const NEW_CONCEPT: &str = "New concept";
 
 /// A drag on the canvas, from left-button down until it's released.
 enum Drag {
@@ -62,8 +65,8 @@ pub struct Editor {
     maps: Vec<Map>,
     /// The map shown on the right, if any.
     open: Option<OpenMap>,
-    /// Window-space top-left of the graph canvas, written during prepaint.
-    canvas_origin: Rc<Cell<Point<Pixels>>>,
+    /// Where the graph canvas is in the window, written during prepaint.
+    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl Editor {
@@ -73,7 +76,7 @@ impl Editor {
             store,
             maps: Vec::new(),
             open: None,
-            canvas_origin: Rc::new(Cell::new(Point::default())),
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
         };
         if editor.load_list(window, cx) {
             editor.open_recent(window, cx);
@@ -317,16 +320,50 @@ impl Editor {
         }
     }
 
+    /// Adds a concept centred on `center` (graph space), selects it and
+    /// saves. If a concept already sits exactly there, the new one is nudged
+    /// down and right, so adding several in a row doesn't stack them.
+    fn add_concept(&mut self, center: Pos, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let (mut x, mut y) = (center.0 - NODE_W / 2., center.1 - NODE_H / 2.);
+        while open
+            .graph
+            .nodes()
+            .iter()
+            .any(|n| (n.x - x).abs() < 1. && (n.y - y).abs() < 1.)
+        {
+            x += 20.;
+            y += 20.;
+        }
+        let id = open.history.add_node(&mut open.graph, NEW_CONCEPT, x, y);
+        open.selected = Some(id);
+        self.save_open(window, cx);
+        cx.notify();
+    }
+
+    /// The header's "Add concept" button: adds one in the middle of the
+    /// visible canvas.
+    fn add_concept_in_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.canvas_bounds.get();
+        let Some(open) = &self.open else {
+            return;
+        };
+        let center = open.viewport.to_graph(bounds.origin, bounds.center());
+        self.add_concept(center, window, cx);
+    }
+
     /// Left button down on the canvas: selects the node under the pointer
-    /// and starts moving it, or clears the selection and starts panning on
-    /// empty space.
+    /// and starts moving it. On empty space, clears the selection and starts
+    /// panning, or adds a concept there on a double-click.
     fn canvas_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let origin = self.canvas_origin.get();
+        let origin = self.canvas_bounds.get().origin;
         let Some(open) = &mut self.open else {
             return;
         };
@@ -340,6 +377,10 @@ impl Editor {
                     grab: (at.0 - node.x, at.1 - node.y),
                     from: (node.x, node.y),
                 });
+            }
+            None if event.click_count == 2 => {
+                self.add_concept(at, window, cx);
+                return;
             }
             None => {
                 open.selected = None;
@@ -358,7 +399,7 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let origin = self.canvas_origin.get();
+        let origin = self.canvas_bounds.get().origin;
         let Some(open) = &mut self.open else {
             return;
         };
@@ -387,7 +428,7 @@ impl Editor {
 
     /// Mouse wheel zooms around the pointer.
     fn canvas_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let origin = self.canvas_origin.get();
+        let origin = self.canvas_bounds.get().origin;
         let Some(open) = &mut self.open else {
             return;
         };
@@ -401,7 +442,7 @@ impl Editor {
     /// so a drag that started on the canvas keeps going when the pointer
     /// leaves it (element listeners stop there — see known issues).
     fn drag_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let origin = self.canvas_origin.get();
+        let origin = self.canvas_bounds.get().origin;
         let Some(open) = &mut self.open else {
             return;
         };
@@ -473,7 +514,7 @@ impl Editor {
             Colors::new(theme),
         );
         let summary = match (open.graph.nodes().len(), open.graph.edges().len()) {
-            (0, _) => "No concepts yet".to_string(),
+            (0, _) => "No concepts yet: double-click the canvas to add one".to_string(),
             (nodes, edges) => format!(
                 "{nodes} concept{} · {edges} link{} · {:.0}%",
                 if nodes == 1 { "" } else { "s" },
@@ -481,7 +522,7 @@ impl Editor {
                 open.viewport.zoom * 100.
             ),
         };
-        let canvas_origin = self.canvas_origin.clone();
+        let canvas_bounds = self.canvas_bounds.clone();
         let editor = cx.entity().downgrade();
 
         v_flex()
@@ -502,6 +543,14 @@ impl Editor {
                     .child(div().text_sm().text_color(muted).child(summary))
                     .child(div().flex_1())
                     .child(
+                        Button::new("add-concept")
+                            .ghost()
+                            .label("Add concept")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_concept_in_view(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("reset-view")
                             .ghost()
                             .label("Reset view")
@@ -520,7 +569,7 @@ impl Editor {
                     .on_scroll(cx.listener(Self::canvas_scroll))
                     .child(
                         canvas(
-                            move |bounds, _, _| canvas_origin.set(bounds.origin),
+                            move |bounds, _, _| canvas_bounds.set(bounds),
                             move |bounds, (), window, cx| {
                                 // Keep nodes panned past the edge off the header.
                                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
