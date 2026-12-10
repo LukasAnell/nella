@@ -199,6 +199,27 @@ impl Editor {
         }
     }
 
+    /// Locks or unlocks the reference of the concept in the panel, as one
+    /// undo step. Not while a generation runs.
+    fn set_reference_locked(&mut self, locked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(node) = open.detail.as_ref().map(|d| d.node) else {
+            return;
+        };
+        if open.generating.is_some() {
+            return;
+        }
+        if open
+            .history
+            .set_reference_locked(&mut open.graph, node, locked)
+        {
+            self.save_open(window, cx);
+            cx.notify();
+        }
+    }
+
     /// The panel for the selected concept, if there is one (see
     /// [`sync_detail`](Self::sync_detail)).
     pub(super) fn detail_panel(
@@ -218,6 +239,9 @@ impl Editor {
             .generating
             .as_ref()
             .is_some_and(|g| g.node == detail.node);
+        // A locked reference can be selected and copied, not changed.
+        let locked = node.reference_locked;
+        let frozen = generating || locked;
 
         let points = detail.points.iter().enumerate().map(|(i, p)| {
             let id = p.id;
@@ -225,16 +249,18 @@ impl Editor {
                 .gap_1()
                 .items_start()
                 .child(
-                    div()
-                        .flex_1()
-                        .child(Textarea::new(&p.field).disabled(generating)),
+                    div().flex_1().child(
+                        Textarea::new(&p.field)
+                            .disabled(generating)
+                            .readonly(locked),
+                    ),
                 )
                 .child(
                     Button::new(("remove-key-point", i))
                         .ghost()
                         .small()
                         .label("✕")
-                        .disabled(generating)
+                        .disabled(frozen)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.remove_key_point(id, window, cx)
                         })),
@@ -257,8 +283,31 @@ impl Editor {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(SharedString::from(node.title.clone())),
                 )
-                .child(heading("Reference"))
-                .child(Textarea::new(&detail.reference).disabled(generating))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(heading("Reference"))
+                        .child(
+                            Button::new("lock-reference")
+                                .ghost()
+                                .small()
+                                .label(if locked {
+                                    "Unlock reference"
+                                } else {
+                                    "Lock reference"
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_reference_locked(!locked, window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    Textarea::new(&detail.reference)
+                        .disabled(generating)
+                        .readonly(locked),
+                )
                 .child(heading("Key points"))
                 .children(points)
                 .children(detail.points.is_empty().then(|| heading("None yet.")))
@@ -270,7 +319,7 @@ impl Editor {
                                 .ghost()
                                 .small()
                                 .label("Add key point")
-                                .disabled(generating)
+                                .disabled(frozen)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_key_point(window, cx)
                                 })),
@@ -284,11 +333,14 @@ impl Editor {
                                 } else {
                                     "Generate"
                                 })
-                                .disabled(busy)
+                                .disabled(busy || locked)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.generate(window, cx)),
                                 ),
                         ),
+                )
+                .children(
+                    locked.then(|| heading("Locked: unlock the reference to edit or generate.")),
                 ),
         )
     }

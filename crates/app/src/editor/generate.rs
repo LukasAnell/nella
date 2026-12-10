@@ -38,6 +38,11 @@ impl Editor {
         if open.generating.is_some() {
             return;
         }
+        // The panel disables the button for a locked reference; `History`
+        // would refuse the answer anyway.
+        if open.graph.node(node).is_none_or(|n| n.reference_locked) {
+            return;
+        }
         let has_content = open
             .graph
             .node(node)
@@ -86,7 +91,7 @@ impl Editor {
         let Some(open) = &mut self.open else {
             return;
         };
-        if open.generating.is_some() {
+        if open.generating.is_some() || open.graph.node(node).is_none_or(|n| n.reference_locked) {
             return;
         }
         let Some(request) = request_for(&open.graph, node) else {
@@ -110,7 +115,8 @@ impl Editor {
 
     /// Replaces the concept's reference and key points with the answer as
     /// one undo step and saves. A failure only shows a message and leaves the
-    /// concept as it was; so does a concept that was deleted meanwhile.
+    /// concept as it was; so does a concept that was deleted meanwhile, or
+    /// whose reference was locked meanwhile (redo can lock it).
     fn apply_generated(
         &mut self,
         node: Uuid,
@@ -130,8 +136,18 @@ impl Editor {
                 return;
             }
         };
-        if open.graph.node(node).is_none() {
-            return;
+        match open.graph.node(node) {
+            None => return,
+            Some(n) if n.reference_locked => {
+                report(
+                    window,
+                    cx,
+                    "The reference was locked while generating, so the answer was discarded."
+                        .to_string(),
+                );
+                return;
+            }
+            Some(_) => {}
         }
         open.history.batch(&mut open.graph, |history, graph| {
             history.set_reference(graph, node, answer.reference);
