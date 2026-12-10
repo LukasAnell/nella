@@ -1,6 +1,7 @@
 //! The main window: a sidebar of maps and the open map.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -14,10 +15,17 @@ use nella_core::history::History;
 use nella_core::model::{Map, MapGraph};
 use nella_core::store::Store;
 
-/// The map being edited, with its undo steps.
+use crate::graph_view::{self, Colors, Scene, Viewport};
+
+/// The map being edited, with its undo steps and how it is being viewed.
 struct OpenMap {
     graph: MapGraph,
     history: History,
+    viewport: Viewport,
+    hovered: Option<Uuid>,
+    selected: Option<Uuid>,
+    /// While the empty canvas is being dragged: the pointer's last position.
+    panning: Option<Point<Pixels>>,
 }
 
 impl OpenMap {
@@ -25,6 +33,10 @@ impl OpenMap {
         Self {
             graph,
             history: History::new(),
+            viewport: Viewport::default(),
+            hovered: None,
+            selected: None,
+            panning: None,
         }
     }
 }
@@ -42,6 +54,8 @@ pub struct Editor {
     maps: Vec<Map>,
     /// The map shown on the right, if any.
     open: Option<OpenMap>,
+    /// Window-space top-left of the graph canvas, written during prepaint.
+    canvas_origin: Rc<Cell<Point<Pixels>>>,
 }
 
 impl Editor {
@@ -51,6 +65,7 @@ impl Editor {
             store,
             maps: Vec::new(),
             open: None,
+            canvas_origin: Rc::new(Cell::new(Point::default())),
         };
         if editor.load_list(window, cx) {
             editor.open_recent(window, cx);
@@ -281,6 +296,201 @@ impl Editor {
                 })
         });
     }
+
+    /// Left button down on the canvas: selects the node under the pointer,
+    /// or clears the selection and starts panning on empty space.
+    fn canvas_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.canvas_origin.get();
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let at = open.viewport.to_graph(origin, event.position);
+        match graph_view::hit_test(&open.graph, at) {
+            Some(id) => open.selected = Some(id),
+            None => {
+                open.selected = None;
+                open.panning = Some(event.position);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Pointer moving over the canvas: tracks the hovered node.
+    fn canvas_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.canvas_origin.get();
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.panning.is_some() {
+            return;
+        }
+        let at = open.viewport.to_graph(origin, event.position);
+        let hovered = graph_view::hit_test(&open.graph, at);
+        if hovered != open.hovered {
+            open.hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    /// The pointer left the canvas (or a dialog covered it): nothing is
+    /// hovered any more.
+    fn canvas_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !*hovered
+            && let Some(open) = &mut self.open
+            && open.hovered.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// Mouse wheel zooms around the pointer.
+    fn canvas_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let origin = self.canvas_origin.get();
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
+        open.viewport
+            .zoom_around(origin, event.position, (dy * 0.002).exp());
+        cx.notify();
+    }
+
+    /// Any pointer move in the window. Registered window-wide during paint,
+    /// so a drag that started on the canvas keeps going when the pointer
+    /// leaves it (element listeners stop there — see known issues).
+    fn drag_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(last) = open.panning else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button was released somewhere we didn't see (outside the
+            // window).
+            open.panning = None;
+            return;
+        }
+        open.viewport.pan_by(last, event.position);
+        open.panning = Some(event.position);
+        cx.notify();
+    }
+
+    /// Any left-button release in the window ends a drag.
+    fn drag_ended(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left
+            && let Some(open) = &mut self.open
+            && open.panning.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    fn reset_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open {
+            open.viewport = Viewport::default();
+            cx.notify();
+        }
+    }
+
+    /// The open map's header and canvas.
+    fn graph_pane(&self, open: &OpenMap, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let scene = Scene::new(
+            &open.graph,
+            open.viewport,
+            open.hovered,
+            open.selected,
+            Colors::new(theme),
+        );
+        let summary = match (open.graph.nodes().len(), open.graph.edges().len()) {
+            (0, _) => "No concepts yet".to_string(),
+            (nodes, edges) => format!(
+                "{nodes} concept{} · {edges} link{} · {:.0}%",
+                if nodes == 1 { "" } else { "s" },
+                if edges == 1 { "" } else { "s" },
+                open.viewport.zoom * 100.
+            ),
+        };
+        let canvas_origin = self.canvas_origin.clone();
+        let editor = cx.entity().downgrade();
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(SharedString::from(open.graph.map().name.clone())),
+                    )
+                    .child(div().text_sm().text_color(muted).child(summary))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("reset-view")
+                            .ghost()
+                            .label("Reset view")
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("graph-canvas")
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
+                    .on_mouse_move(cx.listener(Self::canvas_mouse_move))
+                    .on_hover(cx.listener(Self::canvas_hover))
+                    .on_scroll(cx.listener(Self::canvas_scroll))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| canvas_origin.set(bounds.origin),
+                            move |bounds, (), window, cx| {
+                                // Keep nodes panned past the edge off the header.
+                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                    scene.paint(bounds, window, cx)
+                                });
+                                let moved = editor.clone();
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, _, cx| {
+                                        if phase.bubble() {
+                                            moved
+                                                .update(cx, |this, cx| this.drag_moved(event, cx))
+                                                .ok();
+                                        }
+                                    },
+                                );
+                                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                    if phase.bubble() {
+                                        editor
+                                            .update(cx, |this, cx| this.drag_ended(event, cx))
+                                            .ok();
+                                    }
+                                });
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+    }
 }
 
 /// Shows an error as a notification. Deferred, because the window's
@@ -344,22 +554,12 @@ impl Render for Editor {
                 .child(SidebarMenu::new().children(items));
 
         let main = match &self.open {
-            Some(open) => v_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_xl()
-                        .child(SharedString::from(open.graph.map().name.clone())),
-                )
-                .child(SharedString::from(format!(
-                    "{} concepts, {} links",
-                    open.graph.nodes().len(),
-                    open.graph.edges().len()
-                ))),
+            Some(open) => self.graph_pane(open, cx).into_any_element(),
             None => v_flex()
+                .size_full()
                 .gap_2()
                 .items_center()
+                .justify_center()
                 .child("Create a map to start.")
                 .child(
                     Button::new("first-map")
@@ -368,7 +568,8 @@ impl Render for Editor {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.name_dialog(NameAction::Create, window, cx)
                         })),
-                ),
+                )
+                .into_any_element(),
         };
 
         h_flex()
@@ -376,13 +577,6 @@ impl Render for Editor {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(sidebar)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .child(main),
-            )
+            .child(div().flex_1().h_full().overflow_hidden().child(main))
     }
 }
