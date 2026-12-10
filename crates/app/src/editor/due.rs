@@ -17,7 +17,7 @@ use nella_core::model::{Millis, now_millis};
 use nella_core::schedule::{ConceptSchedule, Status, concepts};
 use nella_core::skill_tree::{State, passed_concepts, pulled_in};
 
-use super::{Editor, OpenMap, report};
+use super::{Editor, OpenMap, Shape, report};
 
 /// The reviewable concepts of the open map with where each stands. Cards are
 /// taken from the cache; until it is filled every concept shows as new.
@@ -114,18 +114,15 @@ impl Editor {
     /// Fills `OpenMap::cards` if it is empty: the schedule of every reviewed
     /// concept, worked out from the saved reviews. Called on every render,
     /// like `sync_detail`; saving a review empties the cache, and so does
-    /// opening another map (a new `OpenMap`).
+    /// opening another map (a new `OpenMap`). It is also redone when the
+    /// concepts or links change (`OpenMap::shape`), including a concept
+    /// deleted or restored.
     pub(super) fn sync_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.open else {
             return;
         };
-        let links: Vec<(Uuid, Uuid)> = open
-            .graph
-            .edges()
-            .iter()
-            .map(|e| (e.from_node, e.to_node))
-            .collect();
-        if open.cards.is_some() && open.links == links {
+        let shape = Shape::of(&open.graph);
+        if open.cards.is_some() && open.shape == shape {
             return;
         }
         let worked_out = self
@@ -161,7 +158,7 @@ impl Editor {
             open.passed = passed;
             open.pulled = pulled;
             open.follow_ups = follow_ups;
-            open.links = links;
+            open.shape = shape;
         }
     }
 

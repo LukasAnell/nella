@@ -176,8 +176,7 @@ struct OpenMap {
     /// graph. Dropped with the map.
     card_review: Option<CardReview>,
     /// The misconception cards of the map (cleared ones too), filled
-    /// together with `cards` (`nella_core::card`). Not kept in step with
-    /// concepts deleted or restored after the map was opened.
+    /// together with `cards` (`nella_core::card`).
     follow_ups: Vec<nella_core::card::Card>,
     /// The schedule of each reviewed concept, worked out from the saved
     /// reviews. `None` until `Editor::sync_cards` fills it; saving a review
@@ -193,7 +192,10 @@ struct OpenMap {
     /// links as well as the reviews, so `links` remembers the links it was
     /// worked out for and `sync_cards` redoes it when they change.
     pulled: HashMap<Uuid, Vec<Uuid>>,
-    links: Vec<(Uuid, Uuid)>,
+    /// The concepts and links `follow_ups` and `pulled` were worked out for.
+    /// `sync_cards` redoes them when it no longer matches the graph, so a
+    /// concept deleted or restored (undo) is picked up too.
+    shape: Shape,
 }
 
 impl OpenMap {
@@ -226,7 +228,7 @@ impl OpenMap {
             cards: None,
             passed: HashSet::new(),
             pulled: HashMap::new(),
-            links: Vec::new(),
+            shape: Shape::default(),
         }
     }
 
@@ -259,7 +261,7 @@ impl OpenMap {
 
 /// What an auto-layout is computed from: the concepts in map order and the
 /// links between them. Positions don't matter, as the layout replaces them.
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 struct Shape {
     nodes: Vec<Uuid>,
     links: Vec<(Uuid, Uuid)>,
