@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
+use nella_core::card::CardAnswer;
 use nella_core::exchange::{csv, json, outline};
 use nella_core::model::MapGraph;
 use nella_core::review::Review;
@@ -53,7 +54,7 @@ impl Editor {
         let imported = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|text| read_map(path, &text));
-        let (mut graph, mut reviews) = match imported {
+        let (mut graph, mut reviews, mut answers) = match imported {
             Ok(imported) => imported,
             Err(e) => {
                 report(window, cx, format!("Couldn't import {file}: {e}."));
@@ -63,7 +64,8 @@ impl Editor {
         let taken = self
             .store
             .uses_any_id(&graph)
-            .and_then(|map| Ok(map || self.store.uses_any_review_id(&reviews)?));
+            .and_then(|map| Ok(map || self.store.uses_any_review_id(&reviews)?))
+            .and_then(|taken| Ok(taken || self.store.uses_any_card_answer_id(&answers)?));
         match taken {
             Ok(false) => {}
             Ok(true) => {
@@ -74,6 +76,7 @@ impl Editor {
                     ", without its review history"
                 };
                 reviews.clear();
+                answers.clear();
                 report(
                     window,
                     cx,
@@ -88,7 +91,7 @@ impl Editor {
                 return;
             }
         }
-        if let Err(e) = self.store.import_map(&graph, &reviews) {
+        if let Err(e) = self.store.import_map(&graph, &reviews, &answers) {
             report(window, cx, format!("Couldn't save the imported map: {e}"));
             return;
         }
@@ -132,7 +135,17 @@ impl Editor {
                         return;
                     }
                 };
-                (Ok(json::export_with_reviews(&open.graph, &reviews)), "json")
+                let answers = match self.store.card_answers_for_map(open.graph.map().id) {
+                    Ok(answers) => answers,
+                    Err(e) => {
+                        report(window, cx, format!("Couldn't read the card answers: {e}"));
+                        return;
+                    }
+                };
+                (
+                    Ok(json::export_with_history(&open.graph, &reviews, &answers)),
+                    "json",
+                )
             }
             ExportFormat::Csv => (csv::export(&open.graph), "csv"),
         };
@@ -182,10 +195,10 @@ pub(super) enum ExportFormat {
     Csv,
 }
 
-/// A file's text as a map and its review history, read by the file's
-/// extension. JSON keeps the map's name and its reviews; other formats name
-/// the map after the file and have no reviews.
-fn read_map(path: &Path, text: &str) -> Result<(MapGraph, Vec<Review>), String> {
+/// A file's text as a map, its review history and its card answers, read by
+/// the file's extension. JSON keeps the map's name, its reviews and answers;
+/// other formats name the map after the file and have neither.
+fn read_map(path: &Path, text: &str) -> Result<(MapGraph, Vec<Review>, Vec<CardAnswer>), String> {
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -195,12 +208,12 @@ fn read_map(path: &Path, text: &str) -> Result<(MapGraph, Vec<Review>), String> 
         |s| s.to_string_lossy().into_owned(),
     );
     match extension.as_deref() {
-        Some("json") => json::import_with_reviews(text).map_err(|e| e.to_string()),
+        Some("json") => json::import_with_history(text).map_err(|e| e.to_string()),
         Some("csv") => csv::import(text, name)
-            .map(|graph| (graph, Vec::new()))
+            .map(|graph| (graph, Vec::new(), Vec::new()))
             .map_err(|e| e.to_string()),
         Some("md" | "markdown") => outline::import(text, name)
-            .map(|graph| (graph, Vec::new()))
+            .map(|graph| (graph, Vec::new(), Vec::new()))
             .map_err(|e| e.to_string()),
         _ => Err("nella can import .json, .csv and .md (Markdown outline) files".to_string()),
     }

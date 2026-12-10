@@ -12,6 +12,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRe
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use uuid::Uuid;
 
+use crate::card::CardAnswer;
 use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Node};
 use crate::review::{Mark, Rating, Review, ReviewMark};
 
@@ -97,6 +98,23 @@ CREATE TABLE review_marks (
 "#,
     // 5: what was written about a ⚠ mark.
     "ALTER TABLE review_marks ADD COLUMN note TEXT;",
+    // 6: answers to misconception cards. Like reviews: no foreign key to the
+    // concept, and never changed after saving.
+    r#"
+CREATE TABLE card_answers (
+    id           BLOB    NOT NULL PRIMARY KEY,
+    map_id       BLOB    NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
+    node_id      BLOB    NOT NULL,
+    review_id    BLOB    NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+    key_point_id BLOB    NOT NULL,
+    answer       TEXT    NOT NULL,
+    correct      INTEGER NOT NULL,
+    answered     INTEGER NOT NULL,
+    created      INTEGER NOT NULL
+) STRICT;
+CREATE INDEX card_answers_map ON card_answers(map_id);
+CREATE INDEX card_answers_review ON card_answers(review_id);
+"#,
 ];
 
 #[derive(Debug)]
@@ -505,20 +523,47 @@ impl Store {
         Ok(false)
     }
 
-    /// Saves a map that came from outside together with its review history.
-    /// For a map that is new to the database (see
-    /// [`uses_any_id`](Self::uses_any_id) and
-    /// [`uses_any_review_id`](Self::uses_any_review_id)). If a review can't
-    /// be saved the map is deleted again, with the reviews already added, so
-    /// a failed import leaves nothing behind (best effort: if that delete
-    /// fails too, the original error is still the one returned).
-    pub fn import_map(&mut self, graph: &MapGraph, reviews: &[Review]) -> Result<(), StoreError> {
-        self.save_map(graph)?;
-        for review in reviews {
-            if let Err(e) = self.add_review(review) {
-                let _ = self.delete_map(graph.map().id);
-                return Err(e);
+    /// Whether any of `answers` has an ID that is already in the database.
+    /// Check this too before [`import_map`](Self::import_map).
+    pub fn uses_any_card_answer_id(&self, answers: &[CardAnswer]) -> Result<bool, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT EXISTS(SELECT 1 FROM card_answers WHERE id = ?1)")?;
+        for answer in answers {
+            if stmt.query_row(params![answer.id.as_bytes()], |row| row.get::<_, bool>(0))? {
+                return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    /// Saves a map that came from outside together with its review history
+    /// and card answers. For a map that is new to the database (see
+    /// [`uses_any_id`](Self::uses_any_id),
+    /// [`uses_any_review_id`](Self::uses_any_review_id) and
+    /// [`uses_any_card_answer_id`](Self::uses_any_card_answer_id)). If a
+    /// review or answer can't be saved the map is deleted again, with what
+    /// was already added, so a failed import leaves nothing behind (best
+    /// effort: if that delete fails too, the original error is still the one
+    /// returned).
+    pub fn import_map(
+        &mut self,
+        graph: &MapGraph,
+        reviews: &[Review],
+        answers: &[CardAnswer],
+    ) -> Result<(), StoreError> {
+        self.save_map(graph)?;
+        let added = reviews
+            .iter()
+            .try_for_each(|review| self.add_review(review))
+            .and_then(|()| {
+                answers
+                    .iter()
+                    .try_for_each(|answer| self.add_card_answer(answer))
+            });
+        if let Err(e) = added {
+            let _ = self.delete_map(graph.map().id);
+            return Err(e);
         }
         Ok(())
     }
@@ -570,6 +615,54 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Saves one answer to a misconception card. Answers are never changed
+    /// afterwards, so this only inserts: a used ID, an unknown map or an
+    /// unknown review is an error.
+    pub fn add_card_answer(&self, answer: &CardAnswer) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO card_answers
+                 (id, map_id, node_id, review_id, key_point_id, answer, correct, answered, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                answer.id.as_bytes(),
+                answer.map_id.as_bytes(),
+                answer.node_id.as_bytes(),
+                answer.review_id.as_bytes(),
+                answer.key_point_id.as_bytes(),
+                answer.answer,
+                answer.correct,
+                answer.answered,
+                answer.created,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every card answer of one map, newest first. Includes answers for
+    /// concepts that have since been deleted.
+    pub fn card_answers_for_map(&self, map_id: Uuid) -> Result<Vec<CardAnswer>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, map_id, node_id, review_id, key_point_id, answer, correct, answered, created
+             FROM card_answers WHERE map_id = ?1 ORDER BY answered DESC, id DESC",
+        )?;
+        let answers = stmt
+            .query_map(params![map_id.as_bytes()], |row| {
+                Ok(CardAnswer {
+                    id: uuid(row, 0)?,
+                    map_id: uuid(row, 1)?,
+                    node_id: uuid(row, 2)?,
+                    review_id: uuid(row, 3)?,
+                    key_point_id: uuid(row, 4)?,
+                    answer: row.get(5)?,
+                    correct: row.get(6)?,
+                    answered: row.get(7)?,
+                    created: row.get(8)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(answers)
     }
 
     /// Every review of one concept, newest first. Works for a concept that
@@ -1313,7 +1406,7 @@ mod tests {
         let first = review_of(&g, &[Mark::Covered, Mark::Wrong], Rating::Again);
         let second = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
         store
-            .import_map(&g, &[first.clone(), second.clone()])
+            .import_map(&g, &[first.clone(), second.clone()], &[])
             .unwrap();
         assert_eq!(store.load_map(g.map().id).unwrap(), Some(g.clone()));
         let mut saved = store.reviews_for_map(g.map().id).unwrap();
@@ -1329,10 +1422,147 @@ mod tests {
         let g = sample_map();
         let review = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
         // The same review twice: the second insert hits the used ID.
-        assert!(store.import_map(&g, &[review.clone(), review]).is_err());
+        assert!(
+            store
+                .import_map(&g, &[review.clone(), review], &[])
+                .is_err()
+        );
         assert_eq!(count(&store, "maps"), 0);
         assert_eq!(count(&store, "nodes"), 0);
         assert_eq!(count(&store, "reviews"), 0);
         assert_eq!(count(&store, "review_marks"), 0);
+    }
+
+    /// A ⚠ review saved in `store`, with the card it makes.
+    fn saved_card(store: &mut Store, g: &MapGraph) -> (Review, crate::card::Card) {
+        let review = review_of(g, &[Mark::Covered, Mark::Wrong], Rating::Again);
+        store.add_review(&review).unwrap();
+        let card = crate::card::cards(g, std::slice::from_ref(&review), &[])
+            .pop()
+            .unwrap();
+        (review, card)
+    }
+
+    #[test]
+    fn a_card_answer_loads_back_newest_first() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let (_, card) = saved_card(&mut store, &g);
+        let mut first = CardAnswer::new(&card, "because rows", true);
+        first.answered = 10;
+        let mut second = CardAnswer::new(&card, "", false);
+        second.answered = 20;
+        store.add_card_answer(&first).unwrap();
+        store.add_card_answer(&second).unwrap();
+
+        assert_eq!(count(&store, "card_answers"), 2);
+        assert_eq!(
+            store.card_answers_for_map(g.map().id).unwrap(),
+            vec![second, first]
+        );
+        assert!(
+            store
+                .card_answers_for_map(Uuid::now_v7())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_answer_to_an_unknown_review_or_with_a_used_id_is_refused() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let (_, card) = saved_card(&mut store, &g);
+
+        let mut stray = CardAnswer::new(&card, "x", true);
+        stray.review_id = Uuid::now_v7();
+        assert!(store.add_card_answer(&stray).is_err());
+
+        let answer = CardAnswer::new(&card, "x", true);
+        store.add_card_answer(&answer).unwrap();
+        assert!(store.add_card_answer(&answer).is_err());
+        assert_eq!(count(&store, "card_answers"), 1);
+    }
+
+    #[test]
+    fn deleting_a_map_deletes_its_card_answers() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let (_, card) = saved_card(&mut store, &g);
+        store
+            .add_card_answer(&CardAnswer::new(&card, "x", true))
+            .unwrap();
+        store.delete_map(g.map().id).unwrap();
+        assert_eq!(count(&store, "card_answers"), 0);
+    }
+
+    #[test]
+    fn card_answers_survive_deleting_and_restoring_their_concept() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = sample_map();
+        store.save_map(&g).unwrap();
+        let (_, card) = saved_card(&mut store, &g);
+        store
+            .add_card_answer(&CardAnswer::new(&card, "x", true))
+            .unwrap();
+        // No foreign key to the concept: saving the map without it keeps
+        // the answers.
+        g.remove_node(card.node_id);
+        store.save_map(&g).unwrap();
+        assert_eq!(store.card_answers_for_map(g.map().id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn uses_any_card_answer_id_finds_a_saved_answer() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        let (_, card) = saved_card(&mut store, &g);
+        let answer = CardAnswer::new(&card, "x", true);
+        assert!(!store.uses_any_card_answer_id(&[]).unwrap());
+        assert!(
+            !store
+                .uses_any_card_answer_id(std::slice::from_ref(&answer))
+                .unwrap()
+        );
+        store.add_card_answer(&answer).unwrap();
+        assert!(store.uses_any_card_answer_id(&[answer]).unwrap());
+    }
+
+    #[test]
+    fn import_map_saves_the_card_answers_and_a_bad_one_undoes_it_all() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        let review = review_of(&g, &[Mark::Covered, Mark::Wrong], Rating::Again);
+        let card = crate::card::cards(&g, std::slice::from_ref(&review), &[])
+            .pop()
+            .unwrap();
+        let answer = CardAnswer::new(&card, "x", true);
+
+        store
+            .import_map(
+                &g,
+                std::slice::from_ref(&review),
+                std::slice::from_ref(&answer),
+            )
+            .unwrap();
+        assert_eq!(
+            store.card_answers_for_map(g.map().id).unwrap(),
+            vec![answer.clone()]
+        );
+        store.delete_map(g.map().id).unwrap();
+
+        // The same answer twice: the second insert hits the used ID.
+        assert!(
+            store
+                .import_map(&g, &[review], &[answer.clone(), answer])
+                .is_err()
+        );
+        assert_eq!(count(&store, "maps"), 0);
+        assert_eq!(count(&store, "reviews"), 0);
+        assert_eq!(count(&store, "card_answers"), 0);
     }
 }
