@@ -2,7 +2,7 @@
 //! spike 2 (`examples/spike2.rs`): one custom-painted canvas, no element per
 //! node. Event handling lives in the editor, which owns the map.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
@@ -84,6 +84,20 @@ pub fn hit_test(graph: &MapGraph, (x, y): Pos) -> Option<Uuid> {
         .iter()
         .rev()
         .find(|n| x >= n.x && x <= n.x + NODE_W && y >= n.y && y <= n.y + NODE_H)
+        .map(|n| n.id)
+}
+
+/// The concepts a selection box with corners `a` and `b` (graph space, any
+/// two opposite corners) touches.
+pub fn nodes_in_box(graph: &MapGraph, a: Pos, b: Pos) -> impl Iterator<Item = Uuid> + '_ {
+    let (left, right) = (a.0.min(b.0), a.0.max(b.0));
+    let (top, bottom) = (a.1.min(b.1), a.1.max(b.1));
+    graph
+        .nodes()
+        .iter()
+        .filter(move |n| {
+            n.x <= right && n.x + NODE_W >= left && n.y <= bottom && n.y + NODE_H >= top
+        })
         .map(|n| n.id)
 }
 
@@ -173,14 +187,16 @@ pub struct LinkPreview {
 }
 
 /// What the canvas highlights on top of the map.
-pub struct Marks {
+pub struct Marks<'a> {
     pub hovered: Option<Uuid>,
-    /// The selected concept.
-    pub selected: Option<Uuid>,
+    /// The selected concepts.
+    pub selected: &'a HashSet<Uuid>,
     pub selected_link: Option<Uuid>,
     /// The concept whose link handle is shown.
     pub handle: Option<Uuid>,
     pub link: Option<LinkPreview>,
+    /// Two opposite corners of the selection box being dragged (graph space).
+    pub selection_box: Option<(Pos, Pos)>,
 }
 
 #[derive(Clone, Copy)]
@@ -226,16 +242,18 @@ pub struct Scene {
     edges: Vec<(usize, usize)>,
     viewport: Viewport,
     hovered: Option<usize>,
-    selected: Option<usize>,
+    /// Per node, in `positions` order.
+    selected: Vec<bool>,
     /// Index into `edges`.
     selected_link: Option<usize>,
     handle: Option<usize>,
     link: Option<ScenePreview>,
+    selection_box: Option<(Pos, Pos)>,
     colors: Colors,
 }
 
 impl Scene {
-    pub fn new(graph: &MapGraph, viewport: Viewport, marks: &Marks, colors: Colors) -> Self {
+    pub fn new(graph: &MapGraph, viewport: Viewport, marks: &Marks<'_>, colors: Colors) -> Self {
         let index: HashMap<Uuid, usize> = graph
             .nodes()
             .iter()
@@ -275,10 +293,15 @@ impl Scene {
             edges,
             viewport,
             hovered: find(marks.hovered),
-            selected: find(marks.selected),
+            selected: graph
+                .nodes()
+                .iter()
+                .map(|n| marks.selected.contains(&n.id))
+                .collect(),
             selected_link,
             handle: find(marks.handle),
             link,
+            selection_box: marks.selection_box,
             colors,
         }
     }
@@ -317,13 +340,13 @@ impl Scene {
         }
     }
 
-    /// Paints links, then nodes on top, then the link handle and a link
-    /// being dragged. An empty map paints nothing.
+    /// Paints links, then nodes on top, then the selection box, a link
+    /// being dragged and the link handle. An empty map paints nothing.
     pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let origin = bounds.origin;
         let view = &self.viewport;
         let z = view.zoom;
-        let active = |n: usize| self.hovered == Some(n) || self.selected == Some(n);
+        let active = |n: usize| self.hovered == Some(n) || self.selected[n];
 
         for (k, &(a, b)) in self.edges.iter().enumerate() {
             let (ax, ay) = self.positions[a];
@@ -358,7 +381,7 @@ impl Scene {
             let (border_width, border_color) = match link_target {
                 Some((_, true)) => (2., self.colors.accent),
                 Some((_, false)) => (2., self.colors.danger),
-                None if self.selected == Some(i) => (2., self.colors.accent),
+                None if self.selected[i] => (2., self.colors.accent),
                 None => (1., self.colors.border),
             };
             window.paint_quad(quad(
@@ -396,6 +419,20 @@ impl Scene {
                     cx,
                 )
                 .ok();
+        }
+
+        // The selection box, see-through so the concepts it touches show.
+        if let Some((a, b)) = self.selection_box {
+            let top_left = view.to_screen(origin, (a.0.min(b.0), a.1.min(b.1)));
+            let bottom_right = view.to_screen(origin, (a.0.max(b.0), a.1.max(b.1)));
+            window.paint_quad(quad(
+                Bounds::from_corners(top_left, bottom_right),
+                px(0.),
+                self.colors.accent.opacity(0.12),
+                px(1.),
+                self.colors.accent,
+                BorderStyle::Solid,
+            ));
         }
 
         // A link being dragged: snaps to the top of an allowed target, red

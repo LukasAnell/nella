@@ -1,7 +1,7 @@
 //! The main window: a sidebar of maps and the open map.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -28,9 +28,22 @@ const NEW_CONCEPT: &str = "New concept";
 enum Drag {
     /// Moving the view: the pointer's last position.
     Pan { last: Point<Pixels> },
-    /// Moving a concept. `grab` is where in the node the pointer took hold
-    /// (graph units); `from` is where the node was when the drag began.
-    Node { id: Uuid, grab: Pos, from: Pos },
+    /// Moving the selected concepts by the grabbed one, `id`. `start` is
+    /// where the pointer went down and `from` where each moving concept was
+    /// then (graph units).
+    Nodes {
+        id: Uuid,
+        start: Pos,
+        from: Vec<(Uuid, Pos)>,
+    },
+    /// Shift+drag on empty canvas: selects the concepts the box from `start`
+    /// to `end` (graph units) touches, on top of `base`, the concepts
+    /// selected when the drag began.
+    SelectBox {
+        start: Pos,
+        end: Pos,
+        base: HashSet<Uuid>,
+    },
     /// Dragging a requires-link out of concept `from`'s handle. `to` is the
     /// pointer (graph units); `target` the other concept under it, if any.
     Link {
@@ -43,8 +56,10 @@ enum Drag {
 actions!(
     nella,
     [
-        /// Deletes the selected concept (with its links) or link.
+        /// Deletes the selected concepts (with their links) or link.
         DeleteSelection,
+        /// Selects every concept of the open map.
+        SelectAllConcepts,
         /// Undoes the last change to the open map.
         UndoEdit,
         /// Redoes the last undone change.
@@ -63,14 +78,47 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-z", UndoEdit, Some(CANVAS_CONTEXT)),
         KeyBinding::new("ctrl-shift-z", RedoEdit, Some(CANVAS_CONTEXT)),
         KeyBinding::new("ctrl-y", RedoEdit, Some(CANVAS_CONTEXT)),
+        KeyBinding::new("ctrl-a", SelectAllConcepts, Some(CANVAS_CONTEXT)),
     ]);
 }
 
-/// What is selected on the canvas.
-#[derive(Clone, Copy, PartialEq)]
-enum Selection {
-    Node(Uuid),
-    Link(Uuid),
+/// What is selected on the canvas: concepts, or one link, never both.
+#[derive(Default)]
+struct Selection {
+    nodes: HashSet<Uuid>,
+    link: Option<Uuid>,
+}
+
+impl Selection {
+    fn node(id: Uuid) -> Self {
+        Self {
+            nodes: HashSet::from([id]),
+            link: None,
+        }
+    }
+
+    fn link(id: Uuid) -> Self {
+        Self {
+            nodes: HashSet::new(),
+            link: Some(id),
+        }
+    }
+
+    /// Shift+click: adds the concept, or removes it if it was selected.
+    fn toggle(&mut self, id: Uuid) {
+        self.link = None;
+        if !self.nodes.remove(&id) {
+            self.nodes.insert(id);
+        }
+    }
+
+    /// Drops whatever is no longer in the map.
+    fn retain_existing(&mut self, graph: &MapGraph) {
+        self.nodes.retain(|&id| graph.node(id).is_some());
+        self.link = self
+            .link
+            .filter(|&id| graph.edges().iter().any(|e| e.id == id));
+    }
 }
 
 /// A concept whose title is being edited in a field over its node.
@@ -85,7 +133,7 @@ struct OpenMap {
     history: History,
     viewport: Viewport,
     hovered: Option<Uuid>,
-    selected: Option<Selection>,
+    selected: Selection,
     drag: Option<Drag>,
     renaming: Option<Renaming>,
     /// Where the canvas was last right-clicked (graph units), for the
@@ -103,7 +151,7 @@ impl OpenMap {
             history: History::new(),
             viewport: Viewport::default(),
             hovered: None,
-            selected: None,
+            selected: Selection::default(),
             drag: None,
             renaming: None,
             menu_at: (0., 0.),
@@ -111,14 +159,14 @@ impl OpenMap {
         }
     }
 
-    /// The concept or link under a graph-space point; concepts first, as
-    /// they paint over links.
-    fn thing_at(&self, at: Pos) -> Option<Selection> {
-        graph_view::hit_test(&self.graph, at)
-            .map(Selection::Node)
-            .or_else(|| {
-                graph_view::hit_link(&self.graph, at, self.viewport.zoom).map(Selection::Link)
-            })
+    /// The selected concepts with where they are, in map order.
+    fn selected_nodes(&self) -> Vec<(Uuid, Pos)> {
+        self.graph
+            .nodes()
+            .iter()
+            .filter(|n| self.selected.nodes.contains(&n.id))
+            .map(|n| (n.id, (n.x, n.y)))
+            .collect()
     }
 }
 
@@ -451,7 +499,7 @@ impl Editor {
             y += 20.;
         }
         let id = open.history.add_node(&mut open.graph, NEW_CONCEPT, x, y);
-        open.selected = Some(Selection::Node(id));
+        open.selected = Selection::node(id);
         self.save_open(window, cx);
         self.start_rename(id, window, cx);
     }
@@ -518,24 +566,34 @@ impl Editor {
         }
     }
 
-    /// Deletes the selected concept (with its links) or link: one undo
-    /// step, then saves. Ends any drag, which might involve it.
+    /// Deletes the selected concepts (with their links) or link: one undo
+    /// step, then saves. Ends any drag, which might involve them.
     fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
         };
-        let removed = match open.selected.take() {
-            Some(Selection::Node(id)) => {
-                if open.renaming.as_ref().is_some_and(|r| r.id == id) {
+        let ids: Vec<Uuid> = open
+            .selected_nodes()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let removed = match std::mem::take(&mut open.selected).link {
+            Some(id) => open.history.remove_edge(&mut open.graph, id),
+            None => {
+                if open.renaming.as_ref().is_some_and(|r| ids.contains(&r.id)) {
                     open.renaming = None;
                 }
-                if open.hovered == Some(id) {
+                if open.hovered.is_some_and(|id| ids.contains(&id)) {
                     open.hovered = None;
                 }
-                open.history.remove_node(&mut open.graph, id)
+                open.history.batch(&mut open.graph, |history, graph| {
+                    let mut removed = false;
+                    for &id in &ids {
+                        removed |= history.remove_node(graph, id);
+                    }
+                    removed
+                })
             }
-            Some(Selection::Link(id)) => open.history.remove_edge(&mut open.graph, id),
-            None => false,
         };
         if removed {
             open.drag = None;
@@ -547,6 +605,17 @@ impl Editor {
     /// The Delete / Backspace key on the canvas.
     fn delete_action(&mut self, _: &DeleteSelection, window: &mut Window, cx: &mut Context<Self>) {
         self.delete_selection(window, cx);
+    }
+
+    /// Ctrl+A on the canvas.
+    fn select_all_action(&mut self, _: &SelectAllConcepts, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open {
+            open.selected = Selection {
+                nodes: open.graph.nodes().iter().map(|n| n.id).collect(),
+                link: None,
+            };
+            cx.notify();
+        }
     }
 
     fn undo_action(&mut self, _: &UndoEdit, window: &mut Window, cx: &mut Context<Self>) {
@@ -578,11 +647,7 @@ impl Editor {
         match result {
             Ok(true) => {
                 let graph = &open.graph;
-                let exists = |selection: Selection| match selection {
-                    Selection::Node(id) => graph.node(id).is_some(),
-                    Selection::Link(id) => graph.edges().iter().any(|e| e.id == id),
-                };
-                open.selected = open.selected.filter(|&s| exists(s));
+                open.selected.retain_existing(graph);
                 open.hovered = open.hovered.filter(|&id| graph.node(id).is_some());
                 let renamed = graph.map().name != name_before;
                 self.save_open(window, cx);
@@ -605,7 +670,9 @@ impl Editor {
     }
 
     /// Right button down on the canvas: selects what's under the pointer
-    /// (or nothing), so the menu that opens next offers the right items.
+    /// (or nothing), so the menu that opens next offers the right items. A
+    /// concept that is already selected keeps the whole selection, so the
+    /// menu can delete it all.
     fn canvas_right_down(
         &mut self,
         event: &MouseDownEvent,
@@ -618,7 +685,15 @@ impl Editor {
             return;
         };
         let at = open.viewport.to_graph(origin, event.position);
-        open.selected = open.thing_at(at);
+        // Concepts first, as they paint over links.
+        match graph_view::hit_test(&open.graph, at) {
+            Some(id) if open.selected.nodes.contains(&id) => {}
+            Some(id) => open.selected = Selection::node(id),
+            None => {
+                open.selected = graph_view::hit_link(&open.graph, at, open.viewport.zoom)
+                    .map_or_else(Selection::default, Selection::link);
+            }
+        }
         open.menu_at = at;
         cx.notify();
     }
@@ -637,8 +712,12 @@ impl Editor {
                     .ok();
             }
         };
-        match open.selected {
-            Some(Selection::Node(id)) => menu
+        if open.selected.link.is_some() {
+            return menu.item(PopupMenuItem::new("Delete link").danger().on_click(delete));
+        }
+        let count = open.selected.nodes.len();
+        match open.selected.nodes.iter().next() {
+            Some(&id) if count == 1 => menu
                 .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                     editor
                         .update(cx, |this, cx| this.start_rename(id, window, cx))
@@ -649,9 +728,11 @@ impl Editor {
                         .danger()
                         .on_click(delete),
                 ),
-            Some(Selection::Link(_)) => {
-                menu.item(PopupMenuItem::new("Delete link").danger().on_click(delete))
-            }
+            Some(_) => menu.item(
+                PopupMenuItem::new(format!("Delete {count} concepts"))
+                    .danger()
+                    .on_click(delete),
+            ),
             None => {
                 let at = open.menu_at;
                 menu.item(
@@ -739,11 +820,13 @@ impl Editor {
         cx.notify();
     }
 
-    /// Left button down on the canvas: selects the node under the pointer
-    /// and starts moving it, or opens its title field on a double-click. On
-    /// empty space, clears the selection and starts panning, or adds a
-    /// concept there on a double-click. Any open title field is finished
-    /// first.
+    /// Left button down on the canvas. On a concept: opens its title field
+    /// on a double-click; with Shift, adds it to the selection or removes it;
+    /// otherwise selects it (unless it's already selected) and starts moving
+    /// the selection. On empty space: with Shift, starts a selection box;
+    /// otherwise clears the selection (or selects the link clicked) and
+    /// starts panning, or adds a concept there on a double-click. Any open
+    /// title field is finished first.
     fn canvas_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -771,19 +854,29 @@ impl Editor {
             cx.notify();
             return;
         }
-        let hit = graph_view::hit_test(&open.graph, at).and_then(|id| open.graph.node(id));
-        match hit {
-            Some(node) if event.click_count == 2 => {
-                let id = node.id;
+        let shift = event.modifiers.shift;
+        match graph_view::hit_test(&open.graph, at) {
+            Some(id) if event.click_count == 2 => {
                 self.start_rename(id, window, cx);
                 return;
             }
-            Some(node) => {
-                open.selected = Some(Selection::Node(node.id));
-                open.drag = Some(Drag::Node {
-                    id: node.id,
-                    grab: (at.0 - node.x, at.1 - node.y),
-                    from: (node.x, node.y),
+            Some(id) if shift => open.selected.toggle(id),
+            Some(id) => {
+                if !open.selected.nodes.contains(&id) {
+                    open.selected = Selection::node(id);
+                }
+                open.drag = Some(Drag::Nodes {
+                    id,
+                    start: at,
+                    from: open.selected_nodes(),
+                });
+            }
+            None if shift => {
+                open.selected.link = None;
+                open.drag = Some(Drag::SelectBox {
+                    start: at,
+                    end: at,
+                    base: open.selected.nodes.clone(),
                 });
             }
             None => {
@@ -793,7 +886,7 @@ impl Editor {
                     return;
                 }
                 // A link is selected by clicking it; dragging still pans.
-                open.selected = link.map(Selection::Link);
+                open.selected = link.map_or_else(Selection::default, Selection::link);
                 open.drag = Some(Drag::Pan {
                     last: event.position,
                 });
@@ -880,9 +973,18 @@ impl Editor {
                 open.viewport.pan_by(*last, event.position);
                 *last = event.position;
             }
-            Some(Drag::Node { id, grab, .. }) => {
+            Some(Drag::Nodes { start, from, .. }) => {
                 let at = open.viewport.to_graph(origin, event.position);
-                open.graph.move_node(*id, at.0 - grab.0, at.1 - grab.1);
+                let (dx, dy) = (at.0 - start.0, at.1 - start.1);
+                for &(id, (x, y)) in from.iter() {
+                    open.graph.move_node(id, x + dx, y + dy);
+                }
+            }
+            Some(Drag::SelectBox { start, end, base }) => {
+                *end = open.viewport.to_graph(origin, event.position);
+                let mut nodes = base.clone();
+                nodes.extend(graph_view::nodes_in_box(&open.graph, *start, *end));
+                open.selected = Selection { nodes, link: None };
             }
             Some(Drag::Link { from, to, target }) => {
                 let at = open.viewport.to_graph(origin, event.position);
@@ -901,10 +1003,11 @@ impl Editor {
         }
     }
 
-    /// Ends the current drag, if any. A moved node becomes one undo step and
-    /// is saved; a click without movement changes nothing. A link dropped on
-    /// another concept is added (one undo step, saved) or, if refused, the
-    /// reason is shown.
+    /// Ends the current drag, if any. Moved concepts become one undo step
+    /// and are saved; a click without movement selects just the concept
+    /// clicked. A link dropped on another concept is added (one undo step,
+    /// saved) or, if refused, the reason is shown. A selection box leaves
+    /// its selection.
     fn finish_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
@@ -913,11 +1016,21 @@ impl Editor {
             return;
         };
         match drag {
-            Drag::Node { id, from, .. } => {
-                let moved = open.graph.node(id).is_some_and(|n| (n.x, n.y) != from);
+            Drag::Nodes { id, from, .. } => {
+                let graph = &open.graph;
+                let moved = from
+                    .iter()
+                    .any(|&(n, p)| graph.node(n).is_some_and(|node| (node.x, node.y) != p));
                 if moved {
-                    open.history.record_move(&open.graph, id, from);
+                    open.history.batch(&mut open.graph, |history, graph| {
+                        for &(n, p) in &from {
+                            history.record_move(graph, n, p);
+                        }
+                    });
                     self.save_open(window, cx);
+                } else {
+                    // A click on one of several selected concepts.
+                    open.selected = Selection::node(id);
                 }
             }
             Drag::Link {
@@ -928,7 +1041,7 @@ impl Editor {
                 Ok(_) => self.save_open(window, cx),
                 Err(e) => report(window, cx, format!("Can't link these concepts: {e}.")),
             },
-            Drag::Link { target: None, .. } | Drag::Pan { .. } => {}
+            Drag::Link { target: None, .. } | Drag::Pan { .. } | Drag::SelectBox { .. } => {}
         }
         cx.notify();
     }
@@ -972,14 +1085,8 @@ impl Editor {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let marks = Marks {
             hovered: open.hovered,
-            selected: match open.selected {
-                Some(Selection::Node(id)) => Some(id),
-                _ => None,
-            },
-            selected_link: match open.selected {
-                Some(Selection::Link(id)) => Some(id),
-                _ => None,
-            },
+            selected: &open.selected.nodes,
+            selected_link: open.selected.link,
             // The handle shows on the hovered concept, but not mid-drag.
             handle: open.hovered.filter(|_| open.drag.is_none()),
             link: match &open.drag {
@@ -990,12 +1097,20 @@ impl Editor {
                 }),
                 _ => None,
             },
+            selection_box: match &open.drag {
+                Some(Drag::SelectBox { start, end, .. }) => Some((*start, *end)),
+                _ => None,
+            },
         };
         let scene = Scene::new(&open.graph, open.viewport, &marks, Colors::new(theme));
+        let selected = match open.selected.nodes.len() {
+            0 | 1 => String::new(),
+            n => format!(" · {n} selected"),
+        };
         let summary = match (open.graph.nodes().len(), open.graph.edges().len()) {
             (0, _) => "No concepts yet: double-click the canvas to add one".to_string(),
             (nodes, edges) => format!(
-                "{nodes} concept{} · {edges} link{} · {:.0}%",
+                "{nodes} concept{} · {edges} link{}{selected} · {:.0}%",
                 if nodes == 1 { "" } else { "s" },
                 if edges == 1 { "" } else { "s" },
                 open.viewport.zoom * 100.
@@ -1074,6 +1189,7 @@ impl Editor {
                     .w_full()
                     .overflow_hidden()
                     .on_action(cx.listener(Self::delete_action))
+                    .on_action(cx.listener(Self::select_all_action))
                     .on_action(cx.listener(Self::undo_action))
                     .on_action(cx.listener(Self::redo_action))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_right_down))
