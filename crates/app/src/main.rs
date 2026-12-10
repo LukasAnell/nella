@@ -1,8 +1,12 @@
+mod editor;
+
 use std::path::PathBuf;
 
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 use nella_core::store::Store;
+
+use editor::Editor;
 
 /// The database file: `$XDG_DATA_HOME/nella/nella.db`, usually
 /// `~/.local/share/nella/nella.db`. Creates the folder if needed.
@@ -14,27 +18,16 @@ fn db_path() -> Result<PathBuf, String> {
     Ok(dir.join("nella.db"))
 }
 
-fn open_store() -> Result<(Store, PathBuf), String> {
+fn open_store() -> Result<Store, String> {
     let path = db_path()?;
-    let store = Store::open(&path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
-    Ok((store, path))
+    Store::open(&path).map_err(|e| format!("can't open {}: {e}", path.display()))
 }
 
-/// Placeholder until the editor exists: shows whether the database opened.
-/// The spikes are in `examples/`.
-struct Editor {
-    store: Result<(Store, PathBuf), String>,
-}
+/// Shown instead of the editor when the database can't be opened.
+struct StartupError(SharedString);
 
-impl Render for Editor {
+impl Render for StartupError {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status: SharedString = match &self.store {
-            Ok((store, path)) => match store.list_maps() {
-                Ok(maps) => format!("{} — maps: {}", path.display(), maps.len()).into(),
-                Err(e) => format!("Couldn't list maps: {e}").into(),
-            },
-            Err(e) => format!("Couldn't open the database: {e}").into(),
-        };
         v_flex()
             .size_full()
             .items_center()
@@ -42,8 +35,8 @@ impl Render for Editor {
             .gap_2()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child("nella — editor coming soon")
-            .child(status)
+            .child("Couldn't open the database")
+            .child(self.0.clone())
     }
 }
 
@@ -60,8 +53,15 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            let store = open_store();
-            gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| Editor { store }))
-                .detach_and_log_err(cx);
+            match open_store() {
+                Ok(store) => gpui_kit::open_window(options, cx, move |window, cx| {
+                    cx.new(|cx| Editor::new(store, window, cx))
+                })
+                .detach_and_log_err(cx),
+                Err(message) => gpui_kit::open_window(options, cx, move |_, cx| {
+                    cx.new(|_| StartupError(message.into()))
+                })
+                .detach_and_log_err(cx),
+            }
         });
 }

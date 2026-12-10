@@ -4,3 +4,6 @@ pub mod history;
 pub mod layout;
 pub mod model;
 pub mod store;
+
+/// Re-exported so front ends can name record IDs without depending on `uuid`.
+pub use uuid::Uuid;
