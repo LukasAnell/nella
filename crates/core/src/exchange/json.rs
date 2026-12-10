@@ -7,12 +7,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::{Edge, EdgeKind, LoadError, Map, MapGraph, Millis, Node};
+use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Millis, Node};
 
 /// The `format` field of every nella map file.
 const FORMAT: &str = "nella-map";
-/// The file version this build writes, and the newest it reads.
-const VERSION: u32 = 1;
+/// The file version this build writes, and the newest it reads. Version 2
+/// added each concept's `reference` and `key_points`; version 1 files are
+/// still read, with those left empty.
+const VERSION: u32 = 2;
 
 /// Why a file couldn't be imported.
 #[derive(Debug)]
@@ -82,8 +84,23 @@ struct Concept {
     id: Uuid,
     title: String,
     notes: String,
+    /// Missing in version 1 files.
+    #[serde(default)]
+    reference: String,
+    /// Missing in version 1 files.
+    #[serde(default)]
+    key_points: Vec<KeyPointRecord>,
     x: f32,
     y: f32,
+    created: Millis,
+    updated: Millis,
+}
+
+/// A key point; it belongs to the concept that lists it, in this order.
+#[derive(Serialize, Deserialize)]
+struct KeyPointRecord {
+    id: Uuid,
+    text: String,
     created: Millis,
     updated: Millis,
 }
@@ -124,6 +141,17 @@ pub fn export(graph: &MapGraph) -> String {
                 id: n.id,
                 title: n.title.clone(),
                 notes: n.notes.clone(),
+                reference: n.reference.clone(),
+                key_points: n
+                    .key_points
+                    .iter()
+                    .map(|k| KeyPointRecord {
+                        id: k.id,
+                        text: k.text.clone(),
+                        created: k.created,
+                        updated: k.updated,
+                    })
+                    .collect(),
                 x: n.x,
                 y: n.y,
                 created: n.created,
@@ -178,8 +206,17 @@ pub fn import(text: &str) -> Result<MapGraph, ImportError> {
             map_id: map.id,
             title: c.title,
             notes: c.notes,
-            reference: String::new(),
-            key_points: Vec::new(),
+            reference: c.reference,
+            key_points: c
+                .key_points
+                .into_iter()
+                .map(|k| KeyPoint {
+                    id: k.id,
+                    text: k.text,
+                    created: k.created,
+                    updated: k.updated,
+                })
+                .collect(),
             x: c.x,
             y: c.y,
             created: c.created,
@@ -218,6 +255,10 @@ mod tests {
         let b = g.add_node("Matrices, «basics»", 0.1, 1234.567);
         let c = g.add_node("Eigenvalues", -0.0, 1e-3);
         g.set_notes(a, "Line one\nLine two, with \"quotes\" and a tab\t.");
+        g.set_reference(b, "A grid of numbers.\nIt represents a linear map.");
+        g.add_key_point(b, "Rows × columns").unwrap();
+        g.add_key_point(b, "Columns are \"images\" of the basis")
+            .unwrap();
         g.add_requires(a, b).unwrap();
         g.add_requires(b, c).unwrap();
         g.add_requires(a, c).unwrap();
@@ -248,7 +289,7 @@ mod tests {
     fn file_names_its_format_and_version() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["format"], "nella-map");
-        assert_eq!(value["version"], 1);
+        assert_eq!(value["version"], 2);
         assert_eq!(value["links"][0]["kind"], "requires");
     }
 
@@ -275,8 +316,46 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
-        let text = r#"{"format": "nella-map", "version": 2, "something": "new"}"#;
-        assert!(matches!(import(text), Err(ImportError::NewerVersion(2))));
+        let text = r#"{"format": "nella-map", "version": 3, "something": "new"}"#;
+        assert!(matches!(import(text), Err(ImportError::NewerVersion(3))));
+    }
+
+    #[test]
+    fn key_points_keep_their_order_and_ids() {
+        let g = sample();
+        let back = import(&export(&g)).unwrap();
+        assert_eq!(back.nodes()[1].key_points, g.nodes()[1].key_points);
+        assert_eq!(back.nodes()[1].key_points.len(), 2);
+    }
+
+    /// A file written before references existed: version 1, no such fields.
+    #[test]
+    fn version_1_file_is_read_with_empty_references() {
+        let g = import_edited(|v| {
+            v["version"] = json!(1);
+            for concept in v["concepts"].as_array_mut().unwrap() {
+                let concept = concept.as_object_mut().unwrap();
+                concept.remove("reference");
+                concept.remove("key_points");
+            }
+        })
+        .unwrap();
+        assert_eq!(g.nodes().len(), 3);
+        assert!(g.nodes().iter().all(|n| n.reference.is_empty()));
+        assert!(g.nodes().iter().all(|n| n.key_points.is_empty()));
+        assert_eq!(g.nodes()[0].title, "Vectors");
+    }
+
+    #[test]
+    fn repeated_key_point_id_is_refused() {
+        let result = import_edited(|v| {
+            let first = v["concepts"][1]["key_points"][0]["id"].clone();
+            v["concepts"][1]["key_points"][1]["id"] = first;
+        });
+        assert!(matches!(
+            result,
+            Err(ImportError::Invalid(LoadError::DuplicateId(_)))
+        ));
     }
 
     #[test]
