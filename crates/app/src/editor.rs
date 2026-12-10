@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
@@ -29,6 +29,12 @@ enum Drag {
     Node { id: Uuid, grab: Pos, from: Pos },
 }
 
+/// A concept whose title is being edited in a field over its node.
+struct Renaming {
+    id: Uuid,
+    input: Entity<InputState>,
+}
+
 /// The map being edited, with its undo steps and how it is being viewed.
 struct OpenMap {
     graph: MapGraph,
@@ -37,6 +43,7 @@ struct OpenMap {
     hovered: Option<Uuid>,
     selected: Option<Uuid>,
     drag: Option<Drag>,
+    renaming: Option<Renaming>,
 }
 
 impl OpenMap {
@@ -48,6 +55,7 @@ impl OpenMap {
             hovered: None,
             selected: None,
             drag: None,
+            renaming: None,
         }
     }
 }
@@ -124,6 +132,7 @@ impl Editor {
     }
 
     fn open_map(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
         if self.is_open(id) {
             return;
         }
@@ -132,6 +141,7 @@ impl Editor {
     }
 
     fn create_map(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
         let graph = MapGraph::new(name);
         if let Err(e) = self.store.save_map(&graph) {
             report(window, cx, format!("Couldn't create the map: {e}"));
@@ -320,10 +330,12 @@ impl Editor {
         }
     }
 
-    /// Adds a concept centred on `center` (graph space), selects it and
-    /// saves. If a concept already sits exactly there, the new one is nudged
-    /// down and right, so adding several in a row doesn't stack them.
+    /// Adds a concept centred on `center` (graph space), selects it, saves,
+    /// and opens its title field. If a concept already sits exactly there,
+    /// the new one is nudged down and right, so adding several in a row
+    /// doesn't stack them.
     fn add_concept(&mut self, center: Pos, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
         let Some(open) = &mut self.open else {
             return;
         };
@@ -340,7 +352,66 @@ impl Editor {
         let id = open.history.add_node(&mut open.graph, NEW_CONCEPT, x, y);
         open.selected = Some(id);
         self.save_open(window, cx);
+        self.start_rename(id, window, cx);
+    }
+
+    /// Opens the title field over concept `id`, with the title selected so
+    /// typing replaces it. Enter (or clicking elsewhere) keeps the new title,
+    /// Escape drops it. Finishes any other rename first.
+    fn start_rename(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
+        let Some(title) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.graph.node(id))
+            .map(|node| node.title.clone())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_rename(window, cx);
+            }
+        })
+        .detach();
+        input.update(cx, |state, cx| {
+            state.select_all(window, cx);
+            state.focus(window, cx);
+        });
+        if let Some(open) = &mut self.open {
+            open.renaming = Some(Renaming { id, input });
+        }
         cx.notify();
+    }
+
+    /// Closes the title field and applies its text as one undo step, then
+    /// saves. A blank or unchanged title changes nothing.
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(Renaming { id, input }) = open.renaming.take() else {
+            return;
+        };
+        let title = input.read(cx).value().trim().to_string();
+        let changed = !title.is_empty() && open.graph.node(id).is_some_and(|n| n.title != title);
+        if changed {
+            open.history.rename_node(&mut open.graph, id, title);
+            // Each rename is its own step, even of the same concept.
+            open.history.seal();
+            self.save_open(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Escape in the title field: closes it, keeping the old title.
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open
+            && open.renaming.take().is_some()
+        {
+            cx.notify();
+        }
     }
 
     /// The header's "Add concept" button: adds one in the middle of the
@@ -355,14 +426,17 @@ impl Editor {
     }
 
     /// Left button down on the canvas: selects the node under the pointer
-    /// and starts moving it. On empty space, clears the selection and starts
-    /// panning, or adds a concept there on a double-click.
+    /// and starts moving it, or opens its title field on a double-click. On
+    /// empty space, clears the selection and starts panning, or adds a
+    /// concept there on a double-click. Any open title field is finished
+    /// first.
     fn canvas_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_rename(window, cx);
         let origin = self.canvas_bounds.get().origin;
         let Some(open) = &mut self.open else {
             return;
@@ -370,6 +444,11 @@ impl Editor {
         let at = open.viewport.to_graph(origin, event.position);
         let hit = graph_view::hit_test(&open.graph, at).and_then(|id| open.graph.node(id));
         match hit {
+            Some(node) if event.click_count == 2 => {
+                let id = node.id;
+                self.start_rename(id, window, cx);
+                return;
+            }
             Some(node) => {
                 open.selected = Some(node.id);
                 open.drag = Some(Drag::Node {
@@ -502,6 +581,30 @@ impl Editor {
         }
     }
 
+    /// The title field over the concept being renamed, placed on the canvas
+    /// at the node's current pan and zoom (at least 120 px wide, so it stays
+    /// usable when zoomed out).
+    fn rename_field(&self, open: &OpenMap, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let renaming = open.renaming.as_ref()?;
+        let node = open.graph.node(renaming.id)?;
+        let view = open.viewport;
+        Some(
+            div()
+                .absolute()
+                .left(px(view.pan.0 + node.x * view.zoom))
+                .top(px(view.pan.1 + node.y * view.zoom))
+                .w(px((NODE_W * view.zoom).max(120.)))
+                .h(px(NODE_H * view.zoom))
+                .flex()
+                .items_center()
+                // Clicks in the field are for the field, not the canvas
+                // behind it (which would finish the rename or drag the node).
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel_rename(cx)))
+                .child(Input::new(&renaming.input).small()),
+        )
+    }
+
     /// The open map's header and canvas.
     fn graph_pane(&self, open: &OpenMap, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -560,6 +663,7 @@ impl Editor {
             .child(
                 div()
                     .id("graph-canvas")
+                    .relative()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
@@ -601,7 +705,8 @@ impl Editor {
                             },
                         )
                         .size_full(),
-                    ),
+                    )
+                    .children(self.rename_field(open, cx)),
             )
     }
 }
