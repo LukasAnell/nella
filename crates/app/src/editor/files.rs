@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
-use nella_core::exchange::{csv, json};
+use nella_core::exchange::{csv, json, outline};
 use nella_core::model::MapGraph;
 
 use super::{Editor, OpenMap, report};
@@ -161,7 +161,8 @@ fn read_map(path: &Path, text: &str) -> Result<MapGraph, String> {
     match extension.as_deref() {
         Some("json") => json::import(text).map_err(|e| e.to_string()),
         Some("csv") => csv::import(text, name).map_err(|e| e.to_string()),
-        _ => Err("nella can import .json and .csv files".to_string()),
+        Some("md" | "markdown") => outline::import(text, name).map_err(|e| e.to_string()),
+        _ => Err("nella can import .json, .csv and .md (Markdown outline) files".to_string()),
     }
 }
 
