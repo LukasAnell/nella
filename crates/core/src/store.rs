@@ -539,12 +539,25 @@ impl Store {
     /// Every review of one concept, newest first. Works for a concept that
     /// has since been deleted.
     pub fn reviews_for_node(&self, node_id: Uuid) -> Result<Vec<Review>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        self.reviews_where("node_id", node_id)
+    }
+
+    /// Every review of every concept of one map, newest first. Includes
+    /// reviews of concepts that have since been deleted.
+    pub fn reviews_for_map(&self, map_id: Uuid) -> Result<Vec<Review>, StoreError> {
+        self.reviews_where("map_id", map_id)
+    }
+
+    /// The reviews whose `column` (`node_id` or `map_id`: always a constant
+    /// from this module, never user input) equals `id`, newest first, with
+    /// their marks.
+    fn reviews_where(&self, column: &str, id: Uuid) -> Result<Vec<Review>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, map_id, node_id, started, finished, answer, gave_up, rating, created, updated
-             FROM reviews WHERE node_id = ?1 ORDER BY finished DESC, id DESC",
-        )?;
+             FROM reviews WHERE {column} = ?1 ORDER BY finished DESC, id DESC"
+        ))?;
         let mut reviews = stmt
-            .query_map(params![node_id.as_bytes()], |row| {
+            .query_map(params![id.as_bytes()], |row| {
                 Ok(Review {
                     id: uuid(row, 0)?,
                     map_id: uuid(row, 1)?,
@@ -562,13 +575,13 @@ impl Store {
             .collect::<Result<Vec<Review>, _>>()?;
 
         // `position` keeps each review's marks in checklist order.
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT m.review_id, m.key_point_id, m.text, m.mark
              FROM review_marks m JOIN reviews r ON r.id = m.review_id
-             WHERE r.node_id = ?1 ORDER BY m.position",
-        )?;
+             WHERE r.{column} = ?1 ORDER BY m.position"
+        ))?;
         let mut marks: HashMap<Uuid, Vec<ReviewMark>> = HashMap::new();
-        let rows = stmt.query_map(params![node_id.as_bytes()], |row| {
+        let rows = stmt.query_map(params![id.as_bytes()], |row| {
             Ok((
                 uuid(row, 0)?,
                 ReviewMark {
@@ -1086,6 +1099,33 @@ mod tests {
         assert_eq!(count(&store, "reviews"), 0);
         assert_eq!(count(&store, "review_marks"), 0);
         assert!(store.reviews_for_node(review.node_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reviews_for_a_map_cover_all_its_concepts_and_no_other_map() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        let other = sample_map().duplicate("Other");
+        store.save_map(&g).unwrap();
+        store.save_map(&other).unwrap();
+
+        // Two reviews of "Matrices" in the first map, one in the other map.
+        let mut older = review_of(&g, &[Mark::Missed, Mark::Missed], Rating::Again);
+        older.finished = 1_000;
+        let mut newer = review_of(&g, &[Mark::Covered, Mark::Covered], Rating::Good);
+        newer.finished = 2_000;
+        let elsewhere = review_of(&other, &[Mark::Partial, Mark::Partial], Rating::Hard);
+        for review in [&older, &newer, &elsewhere] {
+            store.add_review(review).unwrap();
+        }
+
+        let loaded = store.reviews_for_map(g.map().id).unwrap();
+        assert_eq!(loaded, vec![newer, older]);
+        assert_eq!(loaded[1].marks.len(), 2);
+        assert_eq!(
+            store.reviews_for_map(other.map().id).unwrap(),
+            vec![elsewhere]
+        );
     }
 
     #[test]

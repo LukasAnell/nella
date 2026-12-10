@@ -5,6 +5,7 @@ pub mod history;
 pub mod layout;
 pub mod model;
 pub mod review;
+pub mod schedule;
 pub mod settings;
 pub mod store;
 
