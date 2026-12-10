@@ -38,6 +38,12 @@ Select one concept and a panel opens on the right.
 There you write the concept's **reference** (a short explanation) and its **key points** (the checklist a review will be graded against). Changes are saved as you type, and the header's **Undo** / **Redo** cover them.
 Inside a panel field, Ctrl+Z undoes only that field's typing.
 
+**Generate** asks Google's Gemini to write the reference and key points.
+It needs your own API key and a model name, set as environment variables before you start nella: `GEMINI_API_KEY` and `NELLA_GEMINI_MODEL`.
+Generate sends the concept's title, the map's name and the titles of the concept's prerequisites to Google, and nothing else.
+On Google's free tier, Google may use what you send.
+If the concept already has a reference or key points, nella asks before replacing them, and one **Undo** brings the old text back until you open another map.
+
 ## Import and export
 
 | Format           | Import | Export | Notes                        |
