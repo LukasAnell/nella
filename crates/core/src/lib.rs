@@ -4,6 +4,7 @@ pub mod exchange;
 pub mod history;
 pub mod layout;
 pub mod model;
+pub mod settings;
 pub mod store;
 
 /// Re-exported so front ends can name record IDs without depending on `uuid`.
