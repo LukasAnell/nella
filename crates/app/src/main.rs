@@ -47,6 +47,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            editor::bind_keys(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("nella".into()),

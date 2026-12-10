@@ -20,6 +20,10 @@ const HANDLE_R: f32 = 5.;
 /// The handle can be grabbed this far from its centre, in pixels, so it
 /// stays easy to hit when zoomed out.
 const HANDLE_GRAB: f32 = 8.;
+/// A click this close to a link (in pixels) selects it.
+const LINK_GRAB: f32 = 6.;
+/// Straight pieces a link's curve is split into for hit-testing.
+const LINK_SAMPLES: usize = 24;
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 3.;
 
@@ -101,6 +105,63 @@ pub fn on_handle(node: &Node, (x, y): Pos, zoom: f32) -> bool {
     (x - hx).powi(2) + (y - hy).powi(2) <= reach * reach
 }
 
+/// The curve a link is drawn along, from `from` (bottom of the
+/// prerequisite) towards `to` (top of the dependent, where the arrow tip
+/// touches): start, two control points, and the arrow's base.
+fn link_curve(from: Pos, to: Pos) -> [Pos; 4] {
+    let tip = (to.0, to.1 - ARROW);
+    let bend = ((tip.1 - from.1).abs() / 2.).max(20.);
+    [from, (from.0, from.1 + bend), (tip.0, tip.1 - bend), tip]
+}
+
+/// The point at `t` (0 to 1) along a cubic bezier curve.
+fn bezier([p0, p1, p2, p3]: [Pos; 4], t: f32) -> Pos {
+    let u = 1. - t;
+    let (a, b, c, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+    (
+        a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
+        a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
+    )
+}
+
+/// Distance from `p` to the line segment from `a` to `b`.
+fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length2 = dx * dx + dy * dy;
+    let t = if length2 <= f32::EPSILON {
+        0.
+    } else {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length2).clamp(0., 1.)
+    };
+    ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
+}
+
+/// The link under a graph-space point: within a few pixels of its curve or
+/// arrow. Later links win, as they paint on top. Call after [`hit_test`]:
+/// nodes paint over links.
+pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
+    let reach = LINK_GRAB / zoom;
+    graph
+        .edges()
+        .iter()
+        .rev()
+        .find(|edge| {
+            let (Some(a), Some(b)) = (graph.node(edge.from_node), graph.node(edge.to_node)) else {
+                return false;
+            };
+            let to = top_center(b.x, b.y);
+            let curve = link_curve(handle_center(a.x, a.y), to);
+            let points: Vec<Pos> = (0..=LINK_SAMPLES)
+                .map(|i| bezier(curve, i as f32 / LINK_SAMPLES as f32))
+                .chain([to])
+                .collect();
+            points
+                .windows(2)
+                .any(|w| distance_to_segment(at, w[0], w[1]) <= reach)
+        })
+        .map(|edge| edge.id)
+}
+
 /// A link being dragged out of a concept's handle.
 pub struct LinkPreview {
     /// The prerequisite the drag started from.
@@ -114,7 +175,9 @@ pub struct LinkPreview {
 /// What the canvas highlights on top of the map.
 pub struct Marks {
     pub hovered: Option<Uuid>,
+    /// The selected concept.
     pub selected: Option<Uuid>,
+    pub selected_link: Option<Uuid>,
     /// The concept whose link handle is shown.
     pub handle: Option<Uuid>,
     pub link: Option<LinkPreview>,
@@ -164,6 +227,8 @@ pub struct Scene {
     viewport: Viewport,
     hovered: Option<usize>,
     selected: Option<usize>,
+    /// Index into `edges`.
+    selected_link: Option<usize>,
     handle: Option<usize>,
     link: Option<ScenePreview>,
     colors: Colors,
@@ -188,6 +253,18 @@ impl Scene {
                     .and_then(|(id, allowed)| Some((find(Some(id))?, allowed))),
             })
         });
+        let mut edges = Vec::new();
+        let mut selected_link = None;
+        for edge in graph.edges() {
+            let (Some(&a), Some(&b)) = (index.get(&edge.from_node), index.get(&edge.to_node))
+            else {
+                continue;
+            };
+            if marks.selected_link == Some(edge.id) {
+                selected_link = Some(edges.len());
+            }
+            edges.push((a, b));
+        }
         Self {
             titles: graph
                 .nodes()
@@ -195,14 +272,11 @@ impl Scene {
                 .map(|n| SharedString::from(n.title.clone()))
                 .collect(),
             positions: graph.nodes().iter().map(|n| (n.x, n.y)).collect(),
-            edges: graph
-                .edges()
-                .iter()
-                .filter_map(|e| Some((*index.get(&e.from_node)?, *index.get(&e.to_node)?)))
-                .collect(),
+            edges,
             viewport,
             hovered: find(marks.hovered),
             selected: find(marks.selected),
+            selected_link,
             handle: find(marks.handle),
             link,
             colors,
@@ -220,15 +294,14 @@ impl Scene {
         window: &mut Window,
     ) {
         let view = self.viewport;
-        let tip = (to.0, to.1 - ARROW);
-        let bend = ((tip.1 - from.1).abs() / 2.).max(20.);
+        let [start, control_a, control_b, tip] = link_curve(from, to);
 
         let mut line = PathBuilder::stroke(px(width * view.zoom));
-        line.move_to(view.to_screen(origin, from));
+        line.move_to(view.to_screen(origin, start));
         line.cubic_bezier_to(
             view.to_screen(origin, tip),
-            view.to_screen(origin, (from.0, from.1 + bend)),
-            view.to_screen(origin, (tip.0, tip.1 - bend)),
+            view.to_screen(origin, control_a),
+            view.to_screen(origin, control_b),
         );
         if let Ok(path) = line.build() {
             window.paint_path(path, color);
@@ -252,11 +325,12 @@ impl Scene {
         let z = view.zoom;
         let active = |n: usize| self.hovered == Some(n) || self.selected == Some(n);
 
-        for &(a, b) in &self.edges {
+        for (k, &(a, b)) in self.edges.iter().enumerate() {
             let (ax, ay) = self.positions[a];
             let (bx, by) = self.positions[b];
-            let highlighted = active(a) || active(b);
-            let (color, width) = if highlighted {
+            let (color, width) = if self.selected_link == Some(k) {
+                (self.colors.accent, 3.)
+            } else if active(a) || active(b) {
                 (self.colors.accent, 2.)
             } else {
                 (self.colors.edge, 1.25)

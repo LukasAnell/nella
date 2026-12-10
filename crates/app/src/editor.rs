@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
@@ -15,9 +15,7 @@ use nella_core::history::History;
 use nella_core::model::{Map, MapGraph};
 use nella_core::store::Store;
 
-use crate::graph_view::{
-    self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport,
-};
+use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
 
 /// Title of a concept that has just been added.
 const NEW_CONCEPT: &str = "New concept";
@@ -38,6 +36,32 @@ enum Drag {
     },
 }
 
+actions!(
+    nella,
+    [
+        /// Deletes the selected concept (with its links) or link.
+        DeleteSelection
+    ]
+);
+
+/// Key context of the graph canvas, for its key bindings.
+const CANVAS_CONTEXT: &str = "GraphCanvas";
+
+/// Key bindings for the graph canvas; call once at startup.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("delete", DeleteSelection, Some(CANVAS_CONTEXT)),
+        KeyBinding::new("backspace", DeleteSelection, Some(CANVAS_CONTEXT)),
+    ]);
+}
+
+/// What is selected on the canvas.
+#[derive(Clone, Copy, PartialEq)]
+enum Selection {
+    Node(Uuid),
+    Link(Uuid),
+}
+
 /// A concept whose title is being edited in a field over its node.
 struct Renaming {
     id: Uuid,
@@ -50,9 +74,12 @@ struct OpenMap {
     history: History,
     viewport: Viewport,
     hovered: Option<Uuid>,
-    selected: Option<Uuid>,
+    selected: Option<Selection>,
     drag: Option<Drag>,
     renaming: Option<Renaming>,
+    /// Where the canvas was last right-clicked (graph units), for the
+    /// menu's "Add concept here".
+    menu_at: Pos,
 }
 
 impl OpenMap {
@@ -65,7 +92,18 @@ impl OpenMap {
             selected: None,
             drag: None,
             renaming: None,
+            menu_at: (0., 0.),
         }
+    }
+
+    /// The concept or link under a graph-space point; concepts first, as
+    /// they paint over links.
+    fn thing_at(&self, at: Pos) -> Option<Selection> {
+        graph_view::hit_test(&self.graph, at)
+            .map(Selection::Node)
+            .or_else(|| {
+                graph_view::hit_link(&self.graph, at, self.viewport.zoom).map(Selection::Link)
+            })
     }
 }
 
@@ -84,6 +122,8 @@ pub struct Editor {
     open: Option<OpenMap>,
     /// Where the graph canvas is in the window, written during prepaint.
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Keyboard focus of the canvas, so Delete reaches it.
+    canvas_focus: FocusHandle,
 }
 
 impl Editor {
@@ -94,6 +134,7 @@ impl Editor {
             maps: Vec::new(),
             open: None,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            canvas_focus: cx.focus_handle(),
         };
         if editor.load_list(window, cx) {
             editor.open_recent(window, cx);
@@ -359,7 +400,7 @@ impl Editor {
             y += 20.;
         }
         let id = open.history.add_node(&mut open.graph, NEW_CONCEPT, x, y);
-        open.selected = Some(id);
+        open.selected = Some(Selection::Node(id));
         self.save_open(window, cx);
         self.start_rename(id, window, cx);
     }
@@ -411,15 +452,110 @@ impl Editor {
             open.history.seal();
             self.save_open(window, cx);
         }
+        // Back to the canvas, so Delete works without clicking it first.
+        self.canvas_focus.focus(window, cx);
         cx.notify();
     }
 
     /// Escape in the title field: closes it, keeping the old title.
-    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open
             && open.renaming.take().is_some()
         {
+            self.canvas_focus.focus(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Deletes the selected concept (with its links) or link: one undo
+    /// step, then saves. Ends any drag, which might involve it.
+    fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let removed = match open.selected.take() {
+            Some(Selection::Node(id)) => {
+                if open.renaming.as_ref().is_some_and(|r| r.id == id) {
+                    open.renaming = None;
+                }
+                if open.hovered == Some(id) {
+                    open.hovered = None;
+                }
+                open.history.remove_node(&mut open.graph, id)
+            }
+            Some(Selection::Link(id)) => open.history.remove_edge(&mut open.graph, id),
+            None => false,
+        };
+        if removed {
+            open.drag = None;
+            self.save_open(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The Delete / Backspace key on the canvas.
+    fn delete_action(&mut self, _: &DeleteSelection, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_selection(window, cx);
+    }
+
+    /// Right button down on the canvas: selects what's under the pointer
+    /// (or nothing), so the menu that opens next offers the right items.
+    fn canvas_right_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename(window, cx);
+        let origin = self.canvas_bounds.get().origin;
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let at = open.viewport.to_graph(origin, event.position);
+        open.selected = open.thing_at(at);
+        open.menu_at = at;
+        cx.notify();
+    }
+
+    /// The canvas's right-click menu, for whatever `canvas_right_down`
+    /// selected.
+    fn canvas_menu(&self, menu: PopupMenu, editor: WeakEntity<Self>) -> PopupMenu {
+        let Some(open) = &self.open else {
+            return menu;
+        };
+        let delete = {
+            let editor = editor.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                editor
+                    .update(cx, |this, cx| this.delete_selection(window, cx))
+                    .ok();
+            }
+        };
+        match open.selected {
+            Some(Selection::Node(id)) => menu
+                .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                    editor
+                        .update(cx, |this, cx| this.start_rename(id, window, cx))
+                        .ok();
+                }))
+                .item(
+                    PopupMenuItem::new("Delete concept")
+                        .danger()
+                        .on_click(delete),
+                ),
+            Some(Selection::Link(_)) => {
+                menu.item(PopupMenuItem::new("Delete link").danger().on_click(delete))
+            }
+            None => {
+                let at = open.menu_at;
+                menu.item(
+                    PopupMenuItem::new("Add concept here").on_click(move |_, window, cx| {
+                        editor
+                            .update(cx, |this, cx| this.add_concept(at, window, cx))
+                            .ok();
+                    }),
+                )
+            }
         }
     }
 
@@ -446,6 +582,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.commit_rename(window, cx);
+        self.canvas_focus.focus(window, cx);
         let origin = self.canvas_bounds.get().origin;
         let Some(open) = &mut self.open else {
             return;
@@ -473,19 +610,21 @@ impl Editor {
                 return;
             }
             Some(node) => {
-                open.selected = Some(node.id);
+                open.selected = Some(Selection::Node(node.id));
                 open.drag = Some(Drag::Node {
                     id: node.id,
                     grab: (at.0 - node.x, at.1 - node.y),
                     from: (node.x, node.y),
                 });
             }
-            None if event.click_count == 2 => {
-                self.add_concept(at, window, cx);
-                return;
-            }
             None => {
-                open.selected = None;
+                let link = graph_view::hit_link(&open.graph, at, open.viewport.zoom);
+                if link.is_none() && event.click_count == 2 {
+                    self.add_concept(at, window, cx);
+                    return;
+                }
+                // A link is selected by clicking it; dragging still pans.
+                open.selected = link.map(Selection::Link);
                 open.drag = Some(Drag::Pan {
                     last: event.position,
                 });
@@ -651,7 +790,9 @@ impl Editor {
                 // Clicks in the field are for the field, not the canvas
                 // behind it (which would finish the rename or drag the node).
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel_rename(cx)))
+                .on_action(
+                    cx.listener(|this, _: &Escape, window, cx| this.cancel_rename(window, cx)),
+                )
                 .child(Input::new(&renaming.input).small()),
         )
     }
@@ -662,7 +803,14 @@ impl Editor {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let marks = Marks {
             hovered: open.hovered,
-            selected: open.selected,
+            selected: match open.selected {
+                Some(Selection::Node(id)) => Some(id),
+                _ => None,
+            },
+            selected_link: match open.selected {
+                Some(Selection::Link(id)) => Some(id),
+                _ => None,
+            },
             // The handle shows on the hovered concept, but not mid-drag.
             handle: open.hovered.filter(|_| open.drag.is_none()),
             link: match &open.drag {
@@ -686,6 +834,7 @@ impl Editor {
         };
         let canvas_bounds = self.canvas_bounds.clone();
         let editor = cx.entity().downgrade();
+        let menu_editor = editor.clone();
 
         v_flex()
             .size_full()
@@ -722,10 +871,14 @@ impl Editor {
             .child(
                 div()
                     .id("graph-canvas")
+                    .key_context(CANVAS_CONTEXT)
+                    .track_focus(&self.canvas_focus)
                     .relative()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
+                    .on_action(cx.listener(Self::delete_action))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_right_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
                     .on_mouse_move(cx.listener(Self::canvas_mouse_move))
                     .on_hover(cx.listener(Self::canvas_hover))
@@ -765,7 +918,13 @@ impl Editor {
                         )
                         .size_full(),
                     )
-                    .children(self.rename_field(open, cx)),
+                    .children(self.rename_field(open, cx))
+                    // Built after `canvas_right_down` has selected what was
+                    // clicked (the menu is built a frame later).
+                    .context_menu(move |menu, _, cx| match menu_editor.upgrade() {
+                        Some(editor) => editor.read(cx).canvas_menu(menu, menu_editor.clone()),
+                        None => menu,
+                    }),
             )
     }
 }
