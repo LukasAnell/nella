@@ -202,7 +202,7 @@ impl FromSql for Mark {
 
 impl ToSql for Rating {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        i64::from(self.number()).to_sql()
+        Ok(ToSqlOutput::from(i64::from(self.number())))
     }
 }
 
