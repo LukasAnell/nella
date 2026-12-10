@@ -279,9 +279,11 @@ impl Editor {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Free tier"))
                         .child(note(
                             "Generate sends the concept's title, the map's name and its \
-                             prerequisites' titles to Google. On Google's free tier, Google may \
-                             use what you send to improve its products; on the paid tier it does \
-                             not. Check Google's current terms for your key."
+                             prerequisites' titles to Google. \"Grade with AI\" in a review also \
+                             sends your typed answer, the reference and the key points. On \
+                             Google's free tier, Google may use what you send to improve its \
+                             products; on the paid tier it does not. Check Google's current \
+                             terms for your key."
                                 .to_string(),
                         )),
                 )

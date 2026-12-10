@@ -26,6 +26,8 @@ use nella_core::skill_tree::State;
 
 use crate::math;
 
+mod grade;
+
 use super::due::blockers;
 use super::{Editor, Selection, report};
 
@@ -45,6 +47,11 @@ pub(super) struct Reviewing {
     /// Per key point: the other concept a ⚠ mark was mixed up with, if you
     /// picked one. Kept, like the note, only while that key point is ⚠.
     confused: Vec<Option<Uuid>>,
+    /// Per key point: its mark came from the AI and you haven't changed it.
+    ai_marked: Vec<bool>,
+    /// The "Grade with AI" request while it runs. Dropping it ignores the
+    /// answer; it goes with the review.
+    grading: Option<Task<()>>,
     /// The rating you picked; `None` means take the suggestion.
     rating: Option<Rating>,
     /// "I don't know where to start" was pressed.
@@ -237,6 +244,8 @@ impl Editor {
             marks: vec![None; node.key_points.len()],
             notes,
             confused: vec![None; node.key_points.len()],
+            ai_marked: vec![false; node.key_points.len()],
+            grading: None,
             node,
             started: now_millis(),
             stage: Stage::Explain,
@@ -306,6 +315,8 @@ impl Editor {
             && let Some(slot) = review.marks.get_mut(point)
         {
             *slot = Some(mark);
+            // Your pick, even if it is the AI's: no "AI" tag any more.
+            review.ai_marked[point] = false;
             cx.notify();
         }
     }
@@ -624,7 +635,16 @@ impl Editor {
                         .items_start()
                         .justify_between()
                         .child(div().flex_1().child(SharedString::from(point.text.clone())))
-                        .child(buttons),
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .children(
+                                    review.ai_marked[i]
+                                        .then(|| div().text_xs().text_color(muted).child("AI")),
+                                )
+                                .child(buttons),
+                        ),
                 )
                 .children(note)
                 .children(picker)
@@ -671,6 +691,7 @@ impl Editor {
                 .selectable(true)
                 .into_any_element()
             })
+            .children(self.grade_row(review, muted, cx))
             .child(heading(if review.gave_up {
                 "Key points"
             } else {

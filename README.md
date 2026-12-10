@@ -69,6 +69,12 @@ A review has three steps:
 2. **Reveal** the reference and key points, and mark each key point: ✓ covered it, ~ partly, ✗ missed it, ⚠ said something wrong.
 3. **Rate** the review as Again, Hard, Good or Easy. nella suggests one from your marks: any ✗ or ⚠ gives Again, otherwise any ~ gives Hard, otherwise Good. Change it if you like, then **Save review**.
 
+**Grade with AI** (step 2, optional) asks Gemini to mark the key points for you, using the same key and model as Generate.
+It sends your typed answer, the reference and the key points to Google (and the concept's title and the map's name), and nothing else, and only when you press the button.
+It marks the key points you haven't marked yet; its marks are tagged **AI** until you press one yourself, and a ⚠ comes with its note on what was wrong.
+Nothing is saved until you press **Save review**, so check every mark. It is a suggestion from a model, and it can be wrong.
+On Google's free tier, Google may use what you send.
+
 Each saved review is kept with your answer and marks.
 **History** in the panel lists the past reviews of the concept, newest first, with each rating, answer and mark.
 nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time (you can change that under **Settings…**), and never sooner than a day after the last one.
