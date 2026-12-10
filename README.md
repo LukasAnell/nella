@@ -70,6 +70,16 @@ Each saved review is kept with your answer and marks.
 **History** in the panel lists the past reviews of the concept, newest first, with each rating, answer and mark.
 nella schedules the next review of the concept with the FSRS algorithm, aiming at remembering it 90% of the time (you can change that under **Settings…**), and never sooner than a day after the last one.
 The panel shows when the concept is due and about how likely you are to recall it now.
+
+A link from a prerequisite to a concept means the concept requires it.
+A concept is **locked** until each of its prerequisites has been passed, which means its newest review was not rated Again.
+A locked concept is drawn with a dashed border and grey title, and the panel says what to pass first.
+Pressing **Review** on it asks first; **Review anyway** goes on, so the lock is a warning and never stops you.
+A concept you passed earlier, whose prerequisite is not passed now, gets a warning-coloured border and an "At risk" note in the panel.
+A prerequisite without key points never locks anything.
+When a review has a ✗ or ⚠ mark, nella pulls in the one prerequisite you are least likely to recall, if it was not reviewed in the last few hours.
+It counts in **Due (n)** and is listed under "Pulled in by a failed review" until you review it.
+A Hard review pulls nothing in.
 The JSON export carries the review history, so a backup restores it.
 A JSON file whose map is already in nella is imported as a copy with no history.
 Reviews of concepts that have been deleted are not exported.
