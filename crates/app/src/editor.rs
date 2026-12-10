@@ -173,6 +173,22 @@ impl OpenMap {
             .map(|n| (n.id, (n.x, n.y)))
             .collect()
     }
+
+    /// The concepts that show a link handle: the hovered one, and the
+    /// selected one if it is the only one. None while dragging.
+    fn handle_owners(&self) -> Vec<Uuid> {
+        if self.drag.is_some() {
+            return Vec::new();
+        }
+        let mut owners: Vec<Uuid> = self.hovered.into_iter().collect();
+        if self.selected.nodes.len() == 1
+            && let Some(&id) = self.selected.nodes.iter().next()
+            && !owners.contains(&id)
+        {
+            owners.push(id);
+        }
+        owners
+    }
 }
 
 /// What an auto-layout is computed from: the concepts in map order and the
@@ -850,11 +866,12 @@ impl Editor {
             return;
         };
         let at = open.viewport.to_graph(origin, event.position);
-        // The handle (shown on the hovered concept) starts a link.
+        // A handle (on the hovered or the selected concept) starts a link.
         let handle = open
-            .hovered
-            .and_then(|id| open.graph.node(id))
-            .filter(|node| graph_view::on_handle(node, at, open.viewport.zoom));
+            .handle_owners()
+            .into_iter()
+            .filter_map(|id| open.graph.node(id))
+            .find(|node| graph_view::on_handle(node, at, open.viewport.zoom));
         if let Some(node) = handle {
             open.drag = Some(Drag::Link {
                 from: node.id,
@@ -1098,8 +1115,7 @@ impl Editor {
             hovered: open.hovered,
             selected: &open.selected.nodes,
             selected_link: open.selected.link,
-            // The handle shows on the hovered concept, but not mid-drag.
-            handle: open.hovered.filter(|_| open.drag.is_none()),
+            handles: open.handle_owners(),
             link: match &open.drag {
                 Some(Drag::Link { from, to, target }) => Some(LinkPreview {
                     from: *from,

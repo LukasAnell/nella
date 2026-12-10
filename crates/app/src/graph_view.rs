@@ -18,7 +18,8 @@ pub const NODE_H: f32 = 36.;
 /// titles are cut off with "…".
 const TITLE_PADDING: f32 = 8.;
 const ARROW: f32 = 8.;
-/// Radius of the link handle on a hovered concept, in graph units.
+/// Radius of the link handle (on the hovered or selected concept), in graph
+/// units.
 const HANDLE_R: f32 = 5.;
 /// The handle can be grabbed this far from its centre, in pixels, so it
 /// stays easy to hit when zoomed out.
@@ -201,8 +202,8 @@ pub struct Marks<'a> {
     /// The selected concepts.
     pub selected: &'a HashSet<Uuid>,
     pub selected_link: Option<Uuid>,
-    /// The concept whose link handle is shown.
-    pub handle: Option<Uuid>,
+    /// The concepts whose link handles are shown.
+    pub handles: Vec<Uuid>,
     pub link: Option<LinkPreview>,
     /// Two opposite corners of the selection box being dragged (graph space).
     pub selection_box: Option<(Pos, Pos)>,
@@ -255,7 +256,7 @@ pub struct Scene {
     selected: Vec<bool>,
     /// Index into `edges`.
     selected_link: Option<usize>,
-    handle: Option<usize>,
+    handles: Vec<usize>,
     link: Option<ScenePreview>,
     selection_box: Option<(Pos, Pos)>,
     colors: Colors,
@@ -308,7 +309,11 @@ impl Scene {
                 .map(|n| marks.selected.contains(&n.id))
                 .collect(),
             selected_link,
-            handle: find(marks.handle),
+            handles: marks
+                .handles
+                .iter()
+                .filter_map(|&id| find(Some(id)))
+                .collect(),
             link,
             selection_box: marks.selection_box,
             colors,
@@ -481,9 +486,12 @@ impl Scene {
             self.paint_link(origin, (handle_center(fx, fy), end), color, 2., window);
         }
 
-        // The handle to drag links from (stays on the source while linking).
-        let handle = self.link.as_ref().map(|link| link.from).or(self.handle);
-        if let Some(n) = handle {
+        // The handles to drag links from; while linking, only the source's.
+        let handles = match &self.link {
+            Some(link) => vec![link.from],
+            None => self.handles.clone(),
+        };
+        for n in handles {
             let (nx, ny) = self.positions[n];
             let r = HANDLE_R * z;
             let center = view.to_screen(origin, handle_center(nx, ny));
