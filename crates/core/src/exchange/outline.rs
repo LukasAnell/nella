@@ -61,9 +61,13 @@ const TAB: usize = 4;
 /// `[x]`) before the title is dropped.
 fn list_item(line: &str) -> Option<(usize, &str)> {
     let rest = line.trim_start_matches([' ', '\t']);
-    let indent = line[..line.len() - rest.len()]
-        .chars()
-        .fold(0, |col, c| if c == '\t' { col + TAB - col % TAB } else { col + 1 });
+    let indent = line[..line.len() - rest.len()].chars().fold(0, |col, c| {
+        if c == '\t' {
+            col + TAB - col % TAB
+        } else {
+            col + 1
+        }
+    });
     let after = match rest.strip_prefix(['-', '*', '+']) {
         Some(after) => after,
         None => {
@@ -186,7 +190,8 @@ mod tests {
 
     #[test]
     fn nested_items_are_prerequisites_and_repeats_are_one_concept() {
-        let text = "- Eigenvalues\n  - Determinants\n    - Matrices\n      - Vectors\n  - Matrices\n";
+        let text =
+            "- Eigenvalues\n  - Determinants\n    - Matrices\n      - Vectors\n  - Matrices\n";
         let g = import(text, "Linear algebra").unwrap();
         assert_eq!(g.map().name, "Linear algebra");
         assert_eq!(
@@ -230,7 +235,11 @@ mod tests {
 
     #[test]
     fn code_blocks_are_skipped() {
-        let g = import("```\n- not a concept\n```\n~~~\n- nor this\n~~~\n- A\n", "x").unwrap();
+        let g = import(
+            "```\n- not a concept\n```\n~~~\n- nor this\n~~~\n- A\n",
+            "x",
+        )
+        .unwrap();
         assert_eq!(titles(&g), ["A"]);
     }
 
