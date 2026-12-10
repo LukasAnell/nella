@@ -1,72 +1,18 @@
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 
-const SAMPLE: &str = "\
-# Spike 1
+/// Placeholder until the editor exists. The spikes are in `examples/`.
+struct Editor;
 
-Type on the left; this side renders it as **markdown**.
-
-- lists
-- `inline code`
-- *emphasis*
-
-```rust
-fn main() {}
-```
-
-> A quote, and a [link](https://example.com).
-";
-
-struct Spike {
-    editor: Entity<TextareaState>,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl Spike {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Explain a concept from memory…")
-                .default_value(SAMPLE)
-        });
-        // Re-render (and so re-parse the preview) whenever the text changes.
-        let _subscriptions = vec![cx.subscribe(&editor, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })];
-        Self {
-            editor,
-            _subscriptions,
-        }
-    }
-}
-
-impl Render for Spike {
+impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let source = self.editor.read(cx).value();
-        h_flex()
+        v_flex()
             .size_full()
-            .gap_4()
-            .p_4()
+            .items_center()
+            .justify_center()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .child(Textarea::new(&self.editor).size_full()),
-            )
-            .child(
-                v_flex().flex_1().h_full().child(
-                    TextView::markdown("preview", source)
-                        .selectable(true)
-                        .scrollable(true)
-                        .size_full(),
-                ),
-            )
+            .child("nella — editor coming soon")
     }
 }
 
@@ -78,14 +24,11 @@ fn main() {
             gpui_kit::init(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("nella — spike 1".into()),
+                    title: Some("nella".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Spike::new(window, cx))
-            })
-            .detach_and_log_err(cx);
+            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Editor)).detach_and_log_err(cx);
         });
 }

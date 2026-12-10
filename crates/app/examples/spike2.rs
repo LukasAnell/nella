@@ -146,8 +146,13 @@ fn layout(node_count: usize, edges: &[(usize, usize)]) -> Vec<Pos> {
 
 enum Drag {
     /// `grab` is where in the node the cursor took hold, in graph space.
-    Node { index: usize, grab: Pos },
-    Pan { last: Point<Pixels> },
+    Node {
+        index: usize,
+        grab: Pos,
+    },
+    Pan {
+        last: Point<Pixels>,
+    },
 }
 
 struct GraphView {
@@ -402,7 +407,14 @@ impl Scene {
                 px(f32::from(origin.y) + (NODE_H * z - line_height) / 2.),
             );
             shaped
-                .paint(text_origin, px(line_height), TextAlign::Left, None, window, cx)
+                .paint(
+                    text_origin,
+                    px(line_height),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
                 .ok();
         }
     }
