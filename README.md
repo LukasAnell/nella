@@ -1,1 +1,64 @@
 # nella
+
+A desktop study app built on the Feynman technique: explain concepts from memory and track what you know as a skill tree.
+
+**Status:** early. The graph editor for building concept maps works; reviews and spaced repetition are planned.
+
+## Build and run
+
+Enter the Nix dev shell (`direnv allow` or `nix develop`), then:
+
+```sh
+cargo run -p nella-app
+```
+
+Maps are saved automatically to `~/.local/share/nella/nella.db`.
+
+## Usage
+
+A map is a set of concepts joined by links. A link points from a prerequisite to the concept that needs it; cycles are not allowed.
+
+| Action      | How                                                |
+| ----------- | -------------------------------------------------- |
+| Add concept | Double-click empty canvas                          |
+| Rename      | Double-click a concept                             |
+| Link        | Drag from the dot under a concept onto another     |
+| Select      | Click; Shift+click or Shift+drag to select several |
+| Move        | Drag a concept or the selection                    |
+| Pan / zoom  | Drag empty canvas / mouse wheel                    |
+| Delete      | Delete or Backspace, or right-click                |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y                    |
+| Select all  | Ctrl+A                                             |
+
+Shortcuts work when the canvas has focus. The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map** and **Import…**.
+
+## Import and export
+
+| Format           | Import | Export | Notes                        |
+| ---------------- | ------ | ------ | ---------------------------- |
+| JSON             | yes    | yes    | Lossless; use for backup     |
+| CSV              | yes    | yes    | `title,requires,notes`       |
+| Markdown outline | yes    | no     | Nested items = prerequisites |
+
+Each import becomes a new map.
+
+**CSV:** one row per concept; `requires` lists prerequisite titles separated by `;`. Titles must be unique.
+
+```csv
+title,requires,notes
+Matrices,,
+Determinants,Matrices,
+Eigenvalues,Determinants,
+```
+
+**Markdown:** each list item is a concept; items nested under it are its prerequisites. A repeated title is the same concept.
+
+```markdown
+- Eigenvalues
+    - Determinants
+        - Matrices
+```
+
+## License
+
+[AGPL-3.0-or-later](LICENSE)
