@@ -4258,7 +4258,9 @@ version = "0.1.0"
 name = "nella-app"
 version = "0.1.0"
 dependencies = [
+ "dirs 6.0.0",
  "gpui-kit",
+ "nella-core",
 ]
 
 [[package]]
