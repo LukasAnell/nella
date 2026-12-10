@@ -45,11 +45,22 @@ fn entry(review: &Review, now: Millis, muted: Hsla) -> Div {
         div().child(SharedString::from(review.answer.clone()))
     };
     let marks = review.marks.iter().map(|m| {
+        let note = m.note.as_ref().map(|note| {
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child(SharedString::from(format!("You wrote: {note}")))
+        });
         h_flex()
             .gap_2()
             .items_start()
             .child(div().w(px(16.)).child(mark_symbol(m.mark)))
-            .child(div().flex_1().child(SharedString::from(m.text.clone())))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .child(SharedString::from(m.text.clone()))
+                    .children(note),
+            )
     });
     v_flex()
         .gap_1()
