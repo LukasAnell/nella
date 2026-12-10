@@ -261,7 +261,7 @@ mod tests {
     fn one_right_answer_is_not_enough_and_moves_the_due_time() {
         let g = graph();
         let r = review(&g, 0, &[Wrong, Covered]);
-        let first = only(cards(&g, &[r.clone()], &[]));
+        let first = only(cards(&g, std::slice::from_ref(&r), &[]));
         let a = answer(&first, GAP, true);
         let card = only(cards(&g, &[r], &[a]));
         assert_eq!(card.correct_in_a_row, 1);
@@ -275,7 +275,7 @@ mod tests {
     fn two_right_answers_a_day_apart_clear_the_card() {
         let g = graph();
         let r = review(&g, 0, &[Wrong, Covered]);
-        let first = only(cards(&g, &[r.clone()], &[]));
+        let first = only(cards(&g, std::slice::from_ref(&r), &[]));
         let answers = [answer(&first, GAP, true), answer(&first, 2 * GAP, true)];
         let card = only(cards(&g, &[r], &answers));
         assert_eq!(card.correct_in_a_row, 2);
@@ -288,7 +288,7 @@ mod tests {
     fn the_order_the_answers_come_in_does_not_matter() {
         let g = graph();
         let r = review(&g, 0, &[Wrong, Covered]);
-        let first = only(cards(&g, &[r.clone()], &[]));
+        let first = only(cards(&g, std::slice::from_ref(&r), &[]));
         let answers = [answer(&first, 2 * GAP, true), answer(&first, GAP, true)];
         assert!(only(cards(&g, &[r], &answers)).cleared);
     }
@@ -297,13 +297,13 @@ mod tests {
     fn a_wrong_answer_resets_the_count() {
         let g = graph();
         let r = review(&g, 0, &[Wrong, Covered]);
-        let first = only(cards(&g, &[r.clone()], &[]));
+        let first = only(cards(&g, std::slice::from_ref(&r), &[]));
         let answers = [
             answer(&first, GAP, true),
             answer(&first, 2 * GAP, false),
             answer(&first, 3 * GAP, true),
         ];
-        let card = only(cards(&g, &[r.clone()], &answers));
+        let card = only(cards(&g, std::slice::from_ref(&r), &answers));
         assert_eq!(card.correct_in_a_row, 1);
         assert!(!card.cleared);
         assert_eq!(card.due, 4 * GAP);
@@ -317,7 +317,7 @@ mod tests {
     fn two_right_answers_within_a_day_count_once() {
         let g = graph();
         let r = review(&g, 0, &[Wrong, Covered]);
-        let first = only(cards(&g, &[r.clone()], &[]));
+        let first = only(cards(&g, std::slice::from_ref(&r), &[]));
         let answers = [
             answer(&first, GAP, true),
             answer(&first, GAP + GAP / 2, true),
@@ -333,7 +333,7 @@ mod tests {
     fn a_new_wrong_mark_replaces_the_card_and_restarts_the_count() {
         let g = graph();
         let old = review(&g, 0, &[Wrong, Covered]);
-        let first = only(cards(&g, &[old.clone()], &[]));
+        let first = only(cards(&g, std::slice::from_ref(&old), &[]));
         let answers = [answer(&first, GAP, true)];
 
         let newer = review(&g, 5 * GAP, &[Wrong, Covered]);
@@ -357,7 +357,7 @@ mod tests {
     fn answers_belong_to_their_own_card() {
         let g = graph();
         let r = review(&g, 0, &[Wrong, Wrong]);
-        let all = cards(&g, &[r.clone()], &[]);
+        let all = cards(&g, std::slice::from_ref(&r), &[]);
         assert_eq!(all.len(), 2);
         let answers = [answer(&all[0], GAP, true), answer(&all[0], 2 * GAP, true)];
         let after = cards(&g, &[r], &answers);
