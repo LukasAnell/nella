@@ -75,6 +75,29 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
+/// Why stored records don't form a valid map (see [`MapGraph::from_parts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// A node or link belongs to a different map.
+    WrongMap(Uuid),
+    /// Two records share this ID.
+    DuplicateId(Uuid),
+    /// This link would be refused by [`MapGraph::add_requires`].
+    BadLink { id: Uuid, reason: LinkError },
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongMap(id) => write!(f, "record {id} belongs to another map"),
+            Self::DuplicateId(id) => write!(f, "ID {id} is used twice"),
+            Self::BadLink { id, reason } => write!(f, "link {id} is invalid: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
 /// One map with its nodes and links. Links never form a cycle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapGraph {
@@ -96,6 +119,41 @@ impl MapGraph {
             nodes: Vec::new(),
             edges: Vec::new(),
         }
+    }
+
+    /// Rebuilds a map from stored records, checking everything
+    /// [`add_requires`](Self::add_requires) would: IDs unique, every record
+    /// in this map, links between existing nodes, no duplicates, no cycles.
+    /// Nodes and links keep the given order.
+    pub fn from_parts(map: Map, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, LoadError> {
+        let mut ids = HashSet::new();
+        let records = nodes
+            .iter()
+            .map(|n| (n.id, n.map_id))
+            .chain(edges.iter().map(|e| (e.id, e.map_id)));
+        for (id, map_id) in records {
+            if map_id != map.id {
+                return Err(LoadError::WrongMap(id));
+            }
+            if !ids.insert(id) {
+                return Err(LoadError::DuplicateId(id));
+            }
+        }
+        let mut graph = Self {
+            map,
+            nodes,
+            edges: Vec::with_capacity(edges.len()),
+        };
+        for edge in edges {
+            graph
+                .check_requires(edge.from_node, edge.to_node)
+                .map_err(|reason| LoadError::BadLink {
+                    id: edge.id,
+                    reason,
+                })?;
+            graph.edges.push(edge);
+        }
+        Ok(graph)
     }
 
     pub fn map(&self) -> &Map {
@@ -436,5 +494,73 @@ mod tests {
             .map(|e| (index[&e.from_node], index[&e.to_node]))
             .collect();
         assert!(layout(n, &edges, &Spacing::default()).is_ok());
+    }
+
+    /// A map a → b → c, split into the records `from_parts` takes.
+    fn chain_parts() -> (Map, Vec<Node>, Vec<Edge>) {
+        let (mut g, ids) = map_with(&["a", "b", "c"]);
+        g.add_requires(ids[0], ids[1]).unwrap();
+        g.add_requires(ids[1], ids[2]).unwrap();
+        (g.map().clone(), g.nodes().to_vec(), g.edges().to_vec())
+    }
+
+    #[test]
+    fn from_parts_rebuilds_the_same_map() {
+        let (map, nodes, edges) = chain_parts();
+        let g = MapGraph::from_parts(map.clone(), nodes.clone(), edges.clone()).unwrap();
+        assert_eq!(g.map(), &map);
+        assert_eq!(g.nodes(), nodes.as_slice());
+        assert_eq!(g.edges(), edges.as_slice());
+    }
+
+    #[test]
+    fn from_parts_refuses_a_cycle() {
+        let (map, nodes, mut edges) = chain_parts();
+        let mut back = edges[0].clone();
+        back.id = Uuid::now_v7();
+        (back.from_node, back.to_node) = (nodes[2].id, nodes[0].id);
+        edges.push(back.clone());
+        assert_eq!(
+            MapGraph::from_parts(map, nodes, edges),
+            Err(LoadError::BadLink {
+                id: back.id,
+                reason: LinkError::WouldCreateCycle,
+            })
+        );
+    }
+
+    #[test]
+    fn from_parts_refuses_a_link_to_a_missing_node() {
+        let (map, mut nodes, edges) = chain_parts();
+        let gone = nodes.remove(2).id;
+        assert_eq!(
+            MapGraph::from_parts(map, nodes, edges.clone()),
+            Err(LoadError::BadLink {
+                id: edges[1].id,
+                reason: LinkError::UnknownNode(gone),
+            })
+        );
+    }
+
+    #[test]
+    fn from_parts_refuses_records_of_another_map() {
+        let (map, mut nodes, edges) = chain_parts();
+        nodes[1].map_id = Uuid::now_v7();
+        let id = nodes[1].id;
+        assert_eq!(
+            MapGraph::from_parts(map, nodes, edges),
+            Err(LoadError::WrongMap(id))
+        );
+    }
+
+    #[test]
+    fn from_parts_refuses_duplicate_ids() {
+        let (map, mut nodes, edges) = chain_parts();
+        nodes.push(nodes[0].clone());
+        let id = nodes[0].id;
+        assert_eq!(
+            MapGraph::from_parts(map, nodes, edges),
+            Err(LoadError::DuplicateId(id))
+        );
     }
 }
