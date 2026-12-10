@@ -1,0 +1,122 @@
+name: Release build
+
+# Builds nella-app in release mode for Linux, Windows and macOS (Apple silicon).
+#   - Run by hand (Actions tab -> Release build -> Run workflow): the three
+#     archives are kept as workflow artifacts for 14 days.
+#   - Push a tag like v0.1.0: the archives are also attached to a DRAFT GitHub
+#     release; nothing is public until you press "Publish" on it.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Ignore rust-toolchain.toml here (it asks for rust-analyzer, rust-src, ...);
+  # the runners get a minimal stable toolchain instead.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    # A failing platform must not hide the result of the others.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 on purpose: the binary links the runner's glibc, and an
+          # older glibc runs on more distributions than a newer one.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            bin: nella-app
+            pack: tar
+          - name: windows-x86_64
+            os: windows-latest
+            bin: nella-app.exe
+            pack: zip
+          - name: macos-arm64
+            os: macos-latest
+            bin: nella-app
+            pack: tar
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal
+
+      # The same libraries flake.nix lists (build-time and, for the window,
+      # run-time). GPUI loads the Wayland, X11 and Vulkan libraries when the
+      # app starts, so the user's machine needs them too.
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang \
+            libfontconfig-dev libfreetype-dev libssl-dev zlib1g-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-xcb-dev libvulkan-dev
+
+      # GPUI compiles its Metal shaders while building; newer Xcode versions
+      # ship the Metal compiler as a separate download.
+      - name: macOS Metal compiler
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p nella-app
+
+      - name: Pack
+        shell: bash
+        run: |
+          mkdir -p dist/nella
+          cp "target/release/${{ matrix.bin }}" LICENSE README.md dist/nella/
+          cd dist
+          if [ "${{ matrix.pack }}" = zip ]; then
+            7z a -tzip "nella-${{ matrix.name }}.zip" nella
+          else
+            # A tar archive keeps the executable bit; a workflow artifact zip would not.
+            tar -czf "nella-${{ matrix.name }}.tar.gz" nella
+          fi
+          rm -r nella
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nella-${{ matrix.name }}
+          path: dist/nella-${{ matrix.name }}.*
+          if-no-files-found: error
+          retention-days: 14
+
+  # Only for a pushed tag. Makes a draft release; you publish it by hand.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --generate-notes --title "$GITHUB_REF_NAME" dist/*
