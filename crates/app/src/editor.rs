@@ -167,6 +167,9 @@ struct OpenMap {
     history: History,
     viewport: Viewport,
     hovered: Option<Uuid>,
+    /// Which side the related-link handle is on: the side of the hovered
+    /// concept the pointer was last nearer to.
+    handle_side: graph_view::HandleSide,
     selected: Selection,
     drag: Option<Drag>,
     renaming: Option<Renaming>,
@@ -228,6 +231,7 @@ impl OpenMap {
             history: History::new(),
             viewport: Viewport::default(),
             hovered: None,
+            handle_side: graph_view::HandleSide::default(),
             selected: Selection::default(),
             drag: None,
             renaming: None,
@@ -1010,7 +1014,8 @@ impl Editor {
             .into_iter()
             .filter_map(|id| open.graph.node(id))
             .find_map(|node| {
-                graph_view::handle_at(node, at, open.viewport.zoom).map(|kind| (node.id, kind))
+                graph_view::handle_at(node, at, open.viewport.zoom, open.handle_side)
+                    .map(|kind| (node.id, kind))
             });
         if let Some((from, kind)) = handle {
             open.drag = Some(Drag::Link {
@@ -1107,14 +1112,23 @@ impl Editor {
         let on_its_handle = open
             .hovered
             .and_then(|id| open.graph.node(id))
-            .is_some_and(|node| graph_view::handle_at(node, at, open.viewport.zoom).is_some());
+            .is_some_and(|node| {
+                graph_view::handle_at(node, at, open.viewport.zoom, open.handle_side).is_some()
+            });
         let hovered = if on_its_handle {
             open.hovered
         } else {
             graph_view::hit_test(&open.graph, &open.selected.nodes, at)
         };
-        if hovered != open.hovered {
+        // The related handle goes to the side the pointer is nearer to; on
+        // the handle itself the side stays, so it can't jump away.
+        let side = match hovered.and_then(|id| open.graph.node(id)) {
+            Some(node) if !on_its_handle => graph_view::HandleSide::nearest(node, at),
+            _ => open.handle_side,
+        };
+        if hovered != open.hovered || side != open.handle_side {
             open.hovered = hovered;
+            open.handle_side = side;
             cx.notify();
         }
     }
@@ -1303,6 +1317,7 @@ impl Editor {
             selected: &open.selected.nodes,
             selected_link: open.selected.link,
             handles: open.handle_owners(),
+            handle_side: open.handle_side,
             link: match &open.drag {
                 Some(Drag::Link {
                     kind,

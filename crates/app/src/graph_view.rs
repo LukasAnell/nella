@@ -145,9 +145,34 @@ fn handle_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y + NODE_H)
 }
 
-/// Where a concept's related-link handle sits: the middle of its right edge.
-fn related_handle_center(x: f32, y: f32) -> Pos {
-    (x + NODE_W, y + NODE_H / 2.)
+/// Which side edge a concept's related-link handle sits on: the one the
+/// pointer is nearer to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandleSide {
+    Left,
+    #[default]
+    Right,
+}
+
+impl HandleSide {
+    /// The side of `node` that a graph-space point is nearer to. Exactly in
+    /// the middle counts as right.
+    pub fn nearest(node: &Node, (x, _): Pos) -> Self {
+        if x < node.x + NODE_W / 2. {
+            Self::Left
+        } else {
+            Self::Right
+        }
+    }
+}
+
+/// Where a concept's related-link handle sits: the middle of its left or
+/// right edge.
+fn related_handle_center(x: f32, y: f32, side: HandleSide) -> Pos {
+    match side {
+        HandleSide::Left => (x, y + NODE_H / 2.),
+        HandleSide::Right => (x + NODE_W, y + NODE_H / 2.),
+    }
 }
 
 /// The middle of a concept, where a related link is drawn from and to (the
@@ -381,14 +406,14 @@ fn split_arrow(path: &[Pos]) -> Option<(Vec<Pos>, Pos, Pos)> {
 }
 
 /// Which link handle of `node` a graph-space point is on, if any: the one
-/// under the concept starts a requires-link, the one on its right a related
+/// under the concept starts a requires-link, the one on its `side` a related
 /// link.
-pub fn handle_at(node: &Node, (x, y): Pos, zoom: f32) -> Option<EdgeKind> {
+pub fn handle_at(node: &Node, (x, y): Pos, zoom: f32, side: HandleSide) -> Option<EdgeKind> {
     let reach = HANDLE_R.max(HANDLE_GRAB / zoom);
     let near = |(hx, hy): Pos| (x - hx).powi(2) + (y - hy).powi(2) <= reach * reach;
     if near(handle_center(node.x, node.y)) {
         Some(EdgeKind::Requires)
-    } else if near(related_handle_center(node.x, node.y)) {
+    } else if near(related_handle_center(node.x, node.y, side)) {
         Some(EdgeKind::Related)
     } else {
         None
@@ -470,6 +495,8 @@ pub struct Marks<'a> {
     pub selected_link: Option<Uuid>,
     /// The concepts whose link handles are shown.
     pub handles: Vec<Uuid>,
+    /// Which side the related-link handle is on.
+    pub handle_side: HandleSide,
     pub link: Option<LinkPreview>,
     /// Two opposite corners of the selection box being dragged (graph space).
     pub selection_box: Option<(Pos, Pos)>,
@@ -546,6 +573,7 @@ pub struct Scene {
     /// Index into `edges`.
     selected_link: Option<usize>,
     handles: Vec<usize>,
+    handle_side: HandleSide,
     link: Option<ScenePreview>,
     selection_box: Option<(Pos, Pos)>,
     /// Index of the concept being renamed, whose title isn't painted.
@@ -629,6 +657,7 @@ impl Scene {
                 .iter()
                 .filter_map(|&id| find(Some(id)))
                 .collect(),
+            handle_side: marks.handle_side,
             link,
             selection_box: marks.selection_box,
             editing: find(marks.renaming),
@@ -912,7 +941,7 @@ impl Scene {
 
         // The handles to drag links from; while linking, only the one the
         // drag started from. The one under a concept (accent colour) makes a
-        // requires-link, the muted one on its right a related link.
+        // requires-link, the muted one on a side a related link.
         let handles: Vec<(usize, EdgeKind)> = match &self.link {
             Some(link) => vec![(link.from, link.kind)],
             None => self
@@ -926,7 +955,10 @@ impl Scene {
             let r = HANDLE_R * z;
             let (at, fill) = match kind {
                 EdgeKind::Requires => (handle_center(nx, ny), self.colors.accent),
-                EdgeKind::Related => (related_handle_center(nx, ny), self.colors.edge),
+                EdgeKind::Related => (
+                    related_handle_center(nx, ny, self.handle_side),
+                    self.colors.edge,
+                ),
             };
             let centre = view.to_screen(origin, at);
             let corner = point(centre.x - px(r), centre.y - px(r));
@@ -947,13 +979,60 @@ mod tests {
     // Not `use super::*`: that would bring in gpui's own `test` macro (through
     // `gpui_kit::*`), which then takes the place of `#[test]`.
     use super::{
-        FADE_FLOOR, FADE_FULL_AT, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H, NODE_W, Pos,
-        Side, anchors, fade, link_gesture, link_path, split_arrow,
+        FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
+        NODE_W, Pos, Side, anchors, fade, handle_at, link_gesture, link_path, split_arrow,
     };
-    use nella_core::model::EdgeKind;
+    use nella_core::model::{EdgeKind, MapGraph, Node};
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6
+    }
+
+    fn concept_at_origin() -> Node {
+        let mut graph = MapGraph::new("Test");
+        let id = graph.add_node("A", 0., 0.);
+        graph.node(id).unwrap().clone()
+    }
+
+    #[test]
+    fn the_related_handle_goes_to_the_side_the_pointer_is_nearer_to() {
+        let node = concept_at_origin();
+        let y = NODE_H / 2.;
+        assert_eq!(HandleSide::nearest(&node, (10., y)), HandleSide::Left);
+        assert_eq!(
+            HandleSide::nearest(&node, (NODE_W - 10., y)),
+            HandleSide::Right
+        );
+        // Outside the concept the same rule holds.
+        assert_eq!(HandleSide::nearest(&node, (-20., y)), HandleSide::Left);
+        assert_eq!(
+            HandleSide::nearest(&node, (NODE_W + 20., y)),
+            HandleSide::Right
+        );
+    }
+
+    #[test]
+    fn the_related_handle_can_be_grabbed_only_on_its_own_side() {
+        let node = concept_at_origin();
+        let y = NODE_H / 2.;
+        let left = (0., y);
+        let right = (NODE_W, y);
+        assert_eq!(
+            handle_at(&node, left, 1., HandleSide::Left),
+            Some(EdgeKind::Related)
+        );
+        assert_eq!(handle_at(&node, left, 1., HandleSide::Right), None);
+        assert_eq!(
+            handle_at(&node, right, 1., HandleSide::Right),
+            Some(EdgeKind::Related)
+        );
+        assert_eq!(handle_at(&node, right, 1., HandleSide::Left), None);
+        // The requires handle under the concept doesn't depend on the side.
+        let bottom = (NODE_W / 2., NODE_H);
+        assert_eq!(
+            handle_at(&node, bottom, 1., HandleSide::Left),
+            Some(EdgeKind::Requires)
+        );
     }
 
     #[test]
