@@ -4,14 +4,18 @@
 //! dialog opens (like History does) and lays them out. Nothing is stored or
 //! changed.
 
+use std::collections::HashMap;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::{MapGraph, Millis, now_millis};
-use nella_core::skill_tree;
-use nella_core::stats::{self, Calendar, Confusion, Forecast, Overrides, Overview, WeakPoint};
+use nella_core::skill_tree::{self, Standing};
+use nella_core::stats::{
+    self, Blocker, Calendar, Confusion, Dependents, Forecast, Overrides, Overview, WeakPoint,
+};
 
 use super::due::span;
 use super::{Editor, report};
@@ -160,6 +164,122 @@ fn key_points_section(kp: &KeyPoints, muted: Hsla) -> Div {
         ));
 
     v_flex().gap_4().child(weak).child(confused).child(ratings)
+}
+
+/// The graph lists, as text ready to show.
+struct GraphLines {
+    /// The concepts most others rest on: a line and a muted line each.
+    needed: Vec<(String, String)>,
+    /// The prerequisites that hold the most concepts back.
+    blocking: Vec<(String, String)>,
+    /// The titles of the longest chain, the one to learn first at the front.
+    chain: Vec<String>,
+}
+
+/// "1 concept" or "3 concepts".
+fn concepts(count: u32) -> String {
+    if count == 1 {
+        "1 concept".to_string()
+    } else {
+        format!("{count} concepts")
+    }
+}
+
+/// A concept others rest on: its title, then how many need it.
+fn needed_line(found: &Dependents, title: &str) -> (String, String) {
+    (
+        title.to_string(),
+        format!(
+            "Needed by {} · {} directly",
+            concepts(found.all),
+            found.direct
+        ),
+    )
+}
+
+/// A prerequisite that holds others back: its title, then how many it locks
+/// and puts at risk (a count of 0 is left out).
+fn blocker_line(blocker: &Blocker, title: &str) -> (String, String) {
+    let parts: Vec<String> = [(blocker.locked, "locked"), (blocker.at_risk, "at risk")]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+    (
+        title.to_string(),
+        format!("Holds back: {}", parts.join(" · ")),
+    )
+}
+
+/// The lists for the open map's links and standings.
+fn graph_lines(graph: &MapGraph, standings: &HashMap<Uuid, Standing>) -> GraphLines {
+    let needed = stats::dependents(graph)
+        .iter()
+        .take(LIST_LIMIT)
+        .map(|d| needed_line(d, &title_of(graph, d.node_id)))
+        .collect();
+    let blocking = stats::blockers(graph, standings)
+        .iter()
+        .take(LIST_LIMIT)
+        .map(|b| blocker_line(b, &title_of(graph, b.node_id)))
+        .collect();
+    let chain = stats::longest_chain(graph)
+        .iter()
+        .map(|&id| title_of(graph, id))
+        .collect();
+    GraphLines {
+        needed,
+        blocking,
+        chain,
+    }
+}
+
+/// The links part of the dialog.
+fn graph_section(lines: &GraphLines, muted: Hsla) -> Div {
+    let note = |text: SharedString| div().text_sm().text_color(muted).child(text);
+
+    let needed = v_flex()
+        .gap_2()
+        .child(heading("Most needed concepts"))
+        .children(lines.needed.iter().map(|l| entry(l, muted)))
+        .child(note(
+            if lines.needed.is_empty() {
+                "Nothing yet: no concept needs another."
+            } else {
+                "Counts every concept further down the links, reviewed or not."
+            }
+            .into(),
+        ));
+
+    let blocking = v_flex()
+        .gap_2()
+        .child(heading("Holding back the most"))
+        .children(lines.blocking.iter().map(|l| entry(l, muted)))
+        .child(note(
+            if lines.blocking.is_empty() {
+                "Nothing: every prerequisite is passed, or none is needed yet."
+            } else {
+                "Direct prerequisites that are not passed. A concept further down is counted \
+                 for the prerequisite next to it."
+            }
+            .into(),
+        ));
+
+    let chain = v_flex()
+        .gap_2()
+        .child(heading("Longest chain"))
+        .children((!lines.chain.is_empty()).then(|| div().child(lines.chain.join(" → "))))
+        .child(note(if lines.chain.is_empty() {
+            "Nothing yet: no concept needs another.".into()
+        } else {
+            format!(
+                "{}, each needing the one before. Learn them in this order.",
+                concepts(lines.chain.len() as u32)
+            )
+            .into()
+        }));
+
+    v_flex().gap_4().child(needed).child(blocking).child(chain)
 }
 
 /// Minutes east of UTC on this computer right now. Today's offset is used
@@ -463,6 +583,7 @@ impl Editor {
             HEATMAP_WEEKS,
         );
         let kp = key_points(&open.graph, &reviews, now);
+        let links = graph_lines(&open.graph, &standings);
         let name = open.graph.map().name.clone();
 
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -476,7 +597,12 @@ impl Editor {
                         .id("stats-body")
                         .max_h(px(520.))
                         .overflow_y_scroll()
-                        .child(body(&overview, &forecast, &calendar, &kp, now, muted, bar)),
+                        .child(
+                            v_flex()
+                                .gap_4()
+                                .child(body(&overview, &forecast, &calendar, &kp, now, muted, bar))
+                                .child(graph_section(&links, muted)),
+                        ),
                 )
                 .footer(
                     DialogFooter::new().child(
@@ -492,9 +618,12 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use nella_core::Uuid;
-    use nella_core::stats::{Calendar, Confusion, WeakPoint, calendar};
+    use nella_core::stats::{Blocker, Calendar, Confusion, Dependents, WeakPoint, calendar};
 
-    use super::{confusion_line, date_text, days, duration, level, month_labels, share, weak_line};
+    use super::{
+        blocker_line, concepts, confusion_line, date_text, days, duration, level, month_labels,
+        needed_line, share, weak_line,
+    };
 
     #[test]
     fn a_square_is_darker_the_closer_the_day_is_to_the_busiest() {
@@ -575,6 +704,51 @@ mod tests {
             confusion_line(&pair(2), "A", "B", now).1,
             "2 times · last 3 h ago"
         );
+    }
+
+    #[test]
+    fn a_needed_line_says_how_many_rest_on_the_concept() {
+        let found = |direct, all| Dependents {
+            node_id: Uuid::nil(),
+            direct,
+            all,
+        };
+        assert_eq!(
+            needed_line(&found(2, 5), "Vectors"),
+            (
+                "Vectors".to_string(),
+                "Needed by 5 concepts · 2 directly".to_string()
+            )
+        );
+        assert_eq!(
+            needed_line(&found(1, 1), "A").1,
+            "Needed by 1 concept · 1 directly"
+        );
+    }
+
+    #[test]
+    fn a_blocker_line_leaves_out_a_count_of_zero() {
+        let blocker = |locked, at_risk| Blocker {
+            node_id: Uuid::nil(),
+            locked,
+            at_risk,
+        };
+        assert_eq!(
+            blocker_line(&blocker(2, 1), "Vectors"),
+            (
+                "Vectors".to_string(),
+                "Holds back: 2 locked · 1 at risk".to_string()
+            )
+        );
+        assert_eq!(blocker_line(&blocker(3, 0), "A").1, "Holds back: 3 locked");
+        assert_eq!(blocker_line(&blocker(0, 4), "A").1, "Holds back: 4 at risk");
+    }
+
+    #[test]
+    fn concepts_are_pluralised() {
+        assert_eq!(concepts(0), "0 concepts");
+        assert_eq!(concepts(1), "1 concept");
+        assert_eq!(concepts(7), "7 concepts");
     }
 
     #[test]
