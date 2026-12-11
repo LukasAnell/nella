@@ -389,7 +389,8 @@ impl Editor {
                              products; on the paid tier it does not. Check Google's current \
                              terms for your key."
                                 .to_string(),
-                        )),
+                        ))
+                        .child(note(format!("nella {}", env!("CARGO_PKG_VERSION")))),
                 )
                 .footer(
                     DialogFooter::new()

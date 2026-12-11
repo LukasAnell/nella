@@ -89,7 +89,7 @@ jobs:
           if [ "${{ matrix.pack }}" = app ]; then
             # A macOS app bundle: double-clicking it starts nella without a
             # Terminal window.
-            version=$(grep -m1 '^version' ../crates/app/Cargo.toml | cut -d'"' -f2)
+            version=$(grep -m1 '^version = ' ../Cargo.toml | cut -d'"' -f2)
             bundle=nella/nella.app
             mkdir -p "$bundle/Contents/MacOS"
             cp "../target/release/${{ matrix.bin }}" "$bundle/Contents/MacOS/nella"
