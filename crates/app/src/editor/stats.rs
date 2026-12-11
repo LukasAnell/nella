@@ -11,13 +11,23 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::{MapGraph, Millis, now_millis};
 use nella_core::skill_tree;
-use nella_core::stats::{self, Confusion, Forecast, Overrides, Overview, WeakPoint};
+use nella_core::stats::{self, Calendar, Confusion, Forecast, Overrides, Overview, WeakPoint};
 
 use super::due::span;
 use super::{Editor, report};
 
 /// How many days the forecast bars cover, today included.
 const FORECAST_DAYS: usize = 14;
+
+/// How many weeks the heatmap covers, this week included.
+const HEATMAP_WEEKS: usize = 30;
+
+/// The side of one heatmap square, in pixels.
+const CELL: f32 = 12.;
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// How many weak key points and confusion pairs are listed.
 const LIST_LIMIT: usize = 10;
@@ -200,6 +210,116 @@ fn row(label: &'static str, value: impl Into<SharedString>, muted: Hsla) -> Div 
         .child(div().child(value.into()))
 }
 
+/// How dark a heatmap square is, from 0 (no reviews) to 4 (the busiest
+/// days): the count as a share of the busiest day, in quarters, rounded up.
+fn level(count: u32, most: u32) -> u8 {
+    if count == 0 || most == 0 {
+        0
+    } else {
+        (4 * count).div_ceil(most).clamp(1, 4) as u8
+    }
+}
+
+/// "2026-12-11" for a day number.
+fn date_text(day: i64) -> String {
+    let (year, month, date) = stats::civil_date(day);
+    format!("{year:04}-{month:02}-{date:02}")
+}
+
+/// The month name to put over each week's column, where a month begins. The
+/// first column is only named if the next one is in the same month, so two
+/// names never sit side by side.
+fn month_labels(calendar: &Calendar) -> Vec<Option<&'static str>> {
+    let months: Vec<u32> = (0..calendar.weeks.len())
+        .map(|week| stats::civil_date(calendar.day_at(week, 0)).1)
+        .collect();
+    (0..months.len())
+        .map(|week| {
+            let begins = if week == 0 {
+                months.get(1).is_none_or(|&next| next == months[0])
+            } else {
+                months[week] != months[week - 1]
+            };
+            begins.then(|| MONTHS[months[week] as usize - 1])
+        })
+        .collect()
+}
+
+/// A square of the heatmap at `level` (0 to 4).
+fn swatch(level: u8, muted: Hsla, accent: Hsla) -> Div {
+    let color = if level == 0 {
+        muted.opacity(0.15)
+    } else {
+        accent.opacity(0.2 + 0.8 * f32::from(level - 1) / 3.)
+    };
+    div().w(px(CELL)).h(px(CELL)).rounded_sm().bg(color)
+}
+
+/// Reviews per day as squares, a column per week (Monday on top), with
+/// month names above and a few weekday names on the left.
+fn heatmap(calendar: &Calendar, muted: Hsla, accent: Hsla) -> Div {
+    let most = calendar.busiest().map_or(0, |(_, count)| count);
+    let columns = calendar.weeks.iter().map(|week| {
+        v_flex()
+            .gap_0p5()
+            .children(week.iter().map(|cell| match cell {
+                Some(count) => swatch(level(*count, most), muted, accent),
+                None => div().w(px(CELL)).h(px(CELL)),
+            }))
+    });
+    let months = month_labels(calendar).into_iter().map(|label| {
+        div()
+            .w(px(CELL))
+            .h(px(14.))
+            .text_size(px(10.))
+            .text_color(muted)
+            .whitespace_nowrap()
+            .children(label)
+    });
+    let weekdays = ["Mon", "", "Wed", "", "Fri", "", ""].map(|name| {
+        div()
+            .w(px(26.))
+            .h(px(CELL))
+            .text_size(px(9.))
+            .text_color(muted)
+            .whitespace_nowrap()
+            .child(name)
+    });
+    let legend = h_flex()
+        .gap_1()
+        .items_center()
+        .child(div().text_xs().text_color(muted).child("Less"))
+        .children((0..=4).map(|level| swatch(level, muted, accent)))
+        .child(div().text_xs().text_color(muted).child("More"));
+    let caption = match calendar.busiest() {
+        Some((day, count)) => format!("Busiest day shown: {} ({count} reviews)", date_text(day)),
+        None => "No reviews in these weeks.".to_string(),
+    };
+
+    v_flex()
+        .gap_2()
+        .child(heading("Reviews per day"))
+        .child(
+            h_flex()
+                .gap_1()
+                .items_start()
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(div().h(px(14.)))
+                        .children(weekdays),
+                )
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(h_flex().gap_0p5().children(months))
+                        .child(h_flex().gap_0p5().children(columns)),
+                ),
+        )
+        .child(legend)
+        .child(div().text_sm().text_color(muted).child(caption))
+}
+
 /// One column of bars: how many concepts come due on each of the next days.
 fn forecast_bars(forecast: &Forecast, muted: Hsla, bar: Hsla) -> Div {
     let most = forecast.per_day.iter().copied().max().unwrap_or(0).max(1);
@@ -231,6 +351,7 @@ fn forecast_bars(forecast: &Forecast, muted: Hsla, bar: Hsla) -> Div {
 fn body(
     overview: &Overview,
     forecast: &Forecast,
+    calendar: &Calendar,
     kp: &KeyPoints,
     now: Millis,
     muted: Hsla,
@@ -292,6 +413,7 @@ fn body(
         .child(concepts)
         .child(reviews)
         .child(habit)
+        .child(heatmap(calendar, muted, bar))
         .child(ahead)
         .child(key_points_section(kp, muted))
 }
@@ -335,6 +457,11 @@ impl Editor {
         let offset = utc_offset_minutes();
         let overview = stats::overview(&schedules, &standings, &reviews, now, offset);
         let forecast = stats::forecast(&schedules, now, FORECAST_DAYS, offset);
+        let calendar = stats::calendar(
+            &stats::daily_counts(&reviews, offset),
+            stats::day_of(now, offset),
+            HEATMAP_WEEKS,
+        );
         let kp = key_points(&open.graph, &reviews, now);
         let name = open.graph.map().name.clone();
 
@@ -349,7 +476,7 @@ impl Editor {
                         .id("stats-body")
                         .max_h(px(520.))
                         .overflow_y_scroll()
-                        .child(body(&overview, &forecast, &kp, now, muted, bar)),
+                        .child(body(&overview, &forecast, &calendar, &kp, now, muted, bar)),
                 )
                 .footer(
                     DialogFooter::new().child(
@@ -365,9 +492,46 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use nella_core::Uuid;
-    use nella_core::stats::{Confusion, WeakPoint};
+    use nella_core::stats::{Calendar, Confusion, WeakPoint, calendar};
 
-    use super::{confusion_line, days, duration, share, weak_line};
+    use super::{confusion_line, date_text, days, duration, level, month_labels, share, weak_line};
+
+    #[test]
+    fn a_square_is_darker_the_closer_the_day_is_to_the_busiest() {
+        assert_eq!(level(0, 100), 0);
+        // Nothing to compare with: no day has a review.
+        assert_eq!(level(3, 0), 0);
+        assert_eq!(level(1, 100), 1);
+        assert_eq!(level(25, 100), 1);
+        assert_eq!(level(26, 100), 2);
+        assert_eq!(level(50, 100), 2);
+        assert_eq!(level(51, 100), 3);
+        assert_eq!(level(100, 100), 4);
+    }
+
+    #[test]
+    fn a_day_number_reads_as_a_date() {
+        assert_eq!(date_text(0), "1970-01-01");
+        assert_eq!(date_text(20_798), "2026-12-11");
+    }
+
+    #[test]
+    fn a_month_is_named_over_the_week_it_begins_in() {
+        // Weeks starting on Mondays 2 Nov to 7 Dec 2026.
+        let six = calendar(&[], 20_798, 6);
+        assert_eq!(
+            month_labels(&six),
+            [Some("Nov"), None, None, None, None, Some("Dec")]
+        );
+
+        // October's last Monday, then 2 Nov: the first column is not named,
+        // so "Oct" and "Nov" do not sit side by side.
+        let two = Calendar {
+            first_day: 20_752,
+            weeks: vec![[None; 7]; 2],
+        };
+        assert_eq!(month_labels(&two), [None, Some("Nov")]);
+    }
 
     #[test]
     fn a_weak_point_line_names_the_concept_and_the_marks() {
