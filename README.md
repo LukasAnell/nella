@@ -38,7 +38,7 @@ Two concepts have at most one link between them, of either kind.
 | Add concept | Double-click empty canvas                          |
 | Rename      | Double-click a concept                             |
 | Link        | Drag from the dot under a concept onto another, or hold Alt and drag from anywhere on a concept |
-| Select      | Click; Shift+click or Shift+drag to select several |
+| Select      | Click; Ctrl+click or Ctrl+drag to select several (Cmd on a Mac) |
 | Move        | Drag a concept or the selection                    |
 | Pan / zoom  | Drag empty canvas / mouse wheel                    |
 | Delete      | Delete or Backspace, or right-click                |

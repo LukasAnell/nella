@@ -67,7 +67,7 @@ enum Drag {
         start: Pos,
         from: Vec<(Uuid, Pos)>,
     },
-    /// Shift+drag on empty canvas: selects the concepts the box from `start`
+    /// Ctrl+drag on empty canvas: selects the concepts the box from `start`
     /// to `end` (graph units) touches, on top of `base`, the concepts
     /// selected when the drag began.
     SelectBox {
@@ -138,7 +138,7 @@ impl Selection {
         }
     }
 
-    /// Shift+click: adds the concept, or removes it if it was selected.
+    /// Ctrl+click: adds the concept, or removes it if it was selected.
     fn toggle(&mut self, id: Uuid) {
         self.link = None;
         if !self.nodes.remove(&id) {
@@ -984,9 +984,10 @@ impl Editor {
     }
 
     /// Left button down on the canvas. On a concept: opens its title field
-    /// on a double-click; with Shift, adds it to the selection or removes it;
+    /// on a double-click; with Ctrl (Cmd on a Mac), adds it to the selection
+    /// or removes it;
     /// otherwise selects it (unless it's already selected) and starts moving
-    /// the selection. On empty space: with Shift, starts a selection box;
+    /// the selection. On empty space: with Ctrl, starts a selection box;
     /// otherwise clears the selection (or selects the link clicked) and
     /// starts panning, or adds a concept there on a double-click. Any open
     /// title field is finished first.
@@ -1022,6 +1023,9 @@ impl Editor {
             return;
         }
         let shift = event.modifiers.shift;
+        // Ctrl on Linux and Windows, Cmd on a Mac (where Ctrl+click is a
+        // right click).
+        let multi = event.modifiers.secondary(cx);
         let hit = graph_view::hit_test(&open.graph, &open.selected.nodes, at);
         // Alt (with Shift: a related link) turns a drag that starts anywhere
         // on a concept into a link, so the small handles aren't the only way.
@@ -1042,7 +1046,7 @@ impl Editor {
                 self.start_rename(id, false, window, cx);
                 return;
             }
-            Some(id) if shift => open.selected.toggle(id),
+            Some(id) if multi => open.selected.toggle(id),
             Some(id) => {
                 if !open.selected.nodes.contains(&id) {
                     open.selected = Selection::node(id);
@@ -1053,7 +1057,7 @@ impl Editor {
                     from: open.selected_nodes(),
                 });
             }
-            None if shift => {
+            None if multi => {
                 open.selected.link = None;
                 open.drag = Some(Drag::SelectBox {
                     start: at,
