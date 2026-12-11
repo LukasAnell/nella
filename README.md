@@ -111,6 +111,7 @@ A review with a ✗ or ⚠ pulls in the prerequisite you are least likely to rec
 - **Retention:** how likely you want to be to remember a concept when it comes due (70 to 97 percent, default 90).
 - **Review timer:** an optional countdown above the answer box.
 - **Allow pasting into review answers:** off by default, so answers come from memory.
+- **Performance overlay:** off by default. A box in the top right corner of the map with the frame time, how many concepts and links are drawn out of the total, the zoom, and the database file with its schema step. It updates only while the map is redrawing (panning, zooming, dragging).
 
 ## Import and export
 
