@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
@@ -189,12 +190,38 @@ pub(crate) struct RemovedNode {
     pub edges: Vec<(usize, Edge)>,
 }
 
+/// A stamp that changes whenever the thing it belongs to is edited, so a
+/// cache can tell cheaply that it is out of date. Stamps come from one
+/// counter for the whole process, so two graphs (or a graph and its clone
+/// after different edits) never share one. Every stamp is equal to every
+/// other: comparing two graphs compares what is in them, not their history.
+#[derive(Debug, Clone, Copy)]
+struct Stamp(u64);
+
+impl Stamp {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl PartialEq for Stamp {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// One map with its nodes and links. Links never form a cycle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapGraph {
     map: Map,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    /// Changes with every edit (`revision`).
+    revision: Stamp,
+    /// Changes when a concept, a link or a key point is added or removed
+    /// (`structure`).
+    structure: Stamp,
 }
 
 impl MapGraph {
@@ -209,6 +236,8 @@ impl MapGraph {
             },
             nodes: Vec::new(),
             edges: Vec::new(),
+            revision: Stamp::next(),
+            structure: Stamp::next(),
         }
     }
 
@@ -238,6 +267,8 @@ impl MapGraph {
             map,
             nodes,
             edges: Vec::with_capacity(edges.len()),
+            revision: Stamp::next(),
+            structure: Stamp::next(),
         };
         for edge in edges {
             graph
@@ -263,6 +294,31 @@ impl MapGraph {
         &self.edges
     }
 
+    /// A number that is different after every edit of the map (a concept,
+    /// key point or link added, changed, moved or removed, an undo or redo of
+    /// one), and never repeats for another map. A cache of something worked
+    /// out from the whole map is current while this is the same. Two equal
+    /// numbers say nothing about whether two maps are equal.
+    pub fn revision(&self) -> u64 {
+        self.revision.0
+    }
+
+    /// Like [`revision`](Self::revision), but changed only when a concept, a
+    /// link or a key point is added or removed (an undo or redo of one too),
+    /// not by moving or renaming a concept or editing a text: for what
+    /// depends on which concepts, links and key points there are.
+    pub fn structure(&self) -> u64 {
+        self.structure.0
+    }
+
+    /// Marks an edit; every method that changes the map calls it.
+    fn touch(&mut self, structural: bool) {
+        self.revision = Stamp::next();
+        if structural {
+            self.structure = self.revision;
+        }
+    }
+
     /// The requires-links only, in link order.
     pub fn requires_edges(&self) -> impl Iterator<Item = &Edge> {
         self.edges.iter().filter(|e| e.kind == EdgeKind::Requires)
@@ -280,6 +336,7 @@ impl MapGraph {
     pub fn rename(&mut self, name: impl Into<String>) {
         self.map.name = name.into();
         self.map.updated = now_millis();
+        self.touch(false);
     }
 
     /// Adds a node with empty notes and reference, no key points and an
@@ -302,6 +359,7 @@ impl MapGraph {
             updated: now,
         });
         self.map.updated = now;
+        self.touch(true);
         id
     }
 
@@ -338,8 +396,8 @@ impl MapGraph {
     pub fn add_key_point(&mut self, node: Uuid, text: impl Into<String>) -> Option<Uuid> {
         let id = Uuid::now_v7();
         let text = text.into();
-        self.edit_node(node, |n| {
-            // `edit_node` has already set `updated` to now.
+        self.edit_node_as(node, true, |n| {
+            // `edit_node_as` has already set `updated` to now.
             let now = n.updated;
             n.key_points.push(KeyPoint {
                 id,
@@ -403,7 +461,7 @@ impl MapGraph {
             .iter()
             .position(|k| k.id == point)?;
         let mut removed = None;
-        self.edit_node(node, |n| removed = Some(n.key_points.remove(index)));
+        self.edit_node_as(node, true, |n| removed = Some(n.key_points.remove(index)));
         removed.map(|k| (index, k))
     }
 
@@ -421,7 +479,7 @@ impl MapGraph {
             return Err(LoadError::WrongMap(point.id));
         };
         self.check_new_record(point.id, map_id)?;
-        self.edit_node(node, |n| {
+        self.edit_node_as(node, true, |n| {
             point.updated = n.updated;
             let at = index.min(n.key_points.len());
             n.key_points.insert(at, point);
@@ -460,11 +518,17 @@ impl MapGraph {
         }
         if !moves.is_empty() {
             self.map.updated = now;
+            self.touch(false);
         }
         true
     }
 
     fn edit_node(&mut self, id: Uuid, edit: impl FnOnce(&mut Node)) -> bool {
+        self.edit_node_as(id, false, edit)
+    }
+
+    /// `structural` is true for an edit that adds or removes a key point.
+    fn edit_node_as(&mut self, id: Uuid, structural: bool, edit: impl FnOnce(&mut Node)) -> bool {
         let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
             return false;
         };
@@ -472,6 +536,7 @@ impl MapGraph {
         node.updated = now;
         edit(node);
         self.map.updated = now;
+        self.touch(structural);
         true
     }
 
@@ -498,6 +563,7 @@ impl MapGraph {
         }
         self.edges = kept;
         self.map.updated = now_millis();
+        self.touch(true);
         Some(RemovedNode { index, node, edges })
     }
 
@@ -517,6 +583,7 @@ impl MapGraph {
         node.updated = now;
         self.nodes.insert(index.min(self.nodes.len()), node);
         self.map.updated = now;
+        self.touch(true);
         // Ascending positions rebuild the original order: every earlier link
         // is back in place by the time each one is inserted.
         for (i, edge) in edges {
@@ -544,6 +611,7 @@ impl MapGraph {
             updated: now,
         });
         self.map.updated = now;
+        self.touch(true);
         Ok(id)
     }
 
@@ -586,6 +654,7 @@ impl MapGraph {
             updated: now,
         });
         self.map.updated = now;
+        self.touch(true);
         Ok(id)
     }
 
@@ -653,6 +722,7 @@ impl MapGraph {
     pub(crate) fn take_edge(&mut self, id: Uuid) -> Option<(usize, Edge)> {
         let index = self.edges.iter().position(|e| e.id == id)?;
         self.map.updated = now_millis();
+        self.touch(true);
         Some((index, self.edges.remove(index)))
     }
 
@@ -670,6 +740,7 @@ impl MapGraph {
         edge.updated = now;
         self.edges.insert(index.min(self.edges.len()), edge);
         self.map.updated = now;
+        self.touch(true);
         Ok(())
     }
 
@@ -753,6 +824,8 @@ impl MapGraph {
                     updated: now,
                 })
                 .collect(),
+            revision: Stamp::next(),
+            structure: Stamp::next(),
         }
     }
 }
@@ -1501,5 +1574,137 @@ mod tests {
             copy.edges().to_vec(),
         );
         assert_eq!(rebuilt, Ok(copy));
+    }
+
+    /// Runs `edit` and returns the revision and structure numbers before and
+    /// after.
+    fn stamps_around(g: &mut MapGraph, edit: impl FnOnce(&mut MapGraph)) -> [(u64, u64); 2] {
+        let before = (g.revision(), g.structure());
+        edit(g);
+        [before, (g.revision(), g.structure())]
+    }
+
+    /// Asserts that `edit` changes the revision, and the structure too if
+    /// `structural`.
+    fn changes(g: &mut MapGraph, name: &str, structural: bool, edit: impl FnOnce(&mut MapGraph)) {
+        let [before, after] = stamps_around(g, edit);
+        assert_ne!(before.0, after.0, "{name} left the revision");
+        assert_eq!(before.1 != after.1, structural, "{name}: structure");
+    }
+
+    #[test]
+    fn every_edit_changes_the_revision() {
+        let (mut g, ids) = map_with(&["A", "B", "C"]);
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        let point = g.add_key_point(a, "first").unwrap();
+        g.add_key_point(a, "second").unwrap();
+        let link = g.add_requires(a, b).unwrap();
+        changes(&mut g, "rename", false, |g| g.rename("Other"));
+        changes(&mut g, "rename_node", false, |g| {
+            g.rename_node(a, "A2");
+        });
+        changes(&mut g, "set_notes", false, |g| {
+            g.set_notes(a, "n");
+        });
+        changes(&mut g, "set_reference", false, |g| {
+            g.set_reference(a, "r");
+        });
+        changes(&mut g, "set_reference_locked", false, |g| {
+            g.set_reference_locked(a, true);
+        });
+        changes(&mut g, "set_color", false, |g| {
+            g.set_color(a, Some(Tint::Teal));
+        });
+        changes(&mut g, "set_key_point", false, |g| {
+            g.set_key_point(a, point, "y");
+        });
+        changes(&mut g, "move_key_point", false, |g| {
+            g.move_key_point(a, point, 1);
+        });
+        changes(&mut g, "move_node", false, |g| {
+            g.move_node(a, 5., 6.);
+        });
+        changes(&mut g, "move_nodes", false, |g| {
+            g.move_nodes(&[(a, (1., 1.)), (b, (2., 2.))]);
+        });
+        changes(&mut g, "add_node", true, |g| {
+            g.add_node("D", 0., 0.);
+        });
+        changes(&mut g, "add_key_point", true, |g| {
+            g.add_key_point(b, "x");
+        });
+        changes(&mut g, "remove_key_point", true, |g| {
+            g.remove_key_point(a, point);
+        });
+        changes(&mut g, "add_related", true, |g| {
+            g.add_related(b, c).unwrap();
+        });
+        changes(&mut g, "remove_edge", true, |g| {
+            g.remove_edge(link);
+        });
+        changes(&mut g, "remove_node", true, |g| {
+            g.remove_node(c);
+        });
+    }
+
+    #[test]
+    fn restoring_changes_the_revision_and_the_structure() {
+        let (mut g, ids) = map_with(&["A", "B"]);
+        let a = ids[0];
+        let first = g.add_key_point(a, "one").unwrap();
+        let (index, point) = g.take_key_point(a, first).unwrap();
+        changes(&mut g, "restore_key_point", true, |g| {
+            g.restore_key_point(a, index, point).unwrap();
+        });
+        let link = g.add_requires(ids[0], ids[1]).unwrap();
+        let (index, edge) = g.take_edge(link).unwrap();
+        changes(&mut g, "restore_edge", true, |g| {
+            g.restore_edge(index, edge).unwrap();
+        });
+        let removed = g.take_node(ids[1]).unwrap();
+        changes(&mut g, "restore_node", true, |g| {
+            g.restore_node(removed).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_refused_edit_leaves_the_revision() {
+        let (mut g, ids) = map_with(&["A", "B"]);
+        g.add_requires(ids[0], ids[1]).unwrap();
+        let stranger = Uuid::now_v7();
+        let [before, after] = stamps_around(&mut g, |g| {
+            assert!(g.add_requires(ids[1], ids[0]).is_err());
+            assert!(!g.rename_node(stranger, "x"));
+            assert!(!g.move_nodes(&[(stranger, (0., 0.))]));
+            assert!(g.remove_edge(stranger).is_none());
+        });
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn maps_and_copies_do_not_share_a_revision() {
+        let (g, _) = map_with(&["A"]);
+        let other = MapGraph::new("Other");
+        let copy = g.duplicate("Copy");
+        let mut clone = g.clone();
+        assert_eq!(clone.revision(), g.revision());
+        clone.add_node("B", 0., 0.);
+        let all = [
+            g.revision(),
+            other.revision(),
+            copy.revision(),
+            clone.revision(),
+        ];
+        let distinct: HashSet<u64> = all.into_iter().collect();
+        assert_eq!(distinct.len(), 4);
+    }
+
+    #[test]
+    fn equal_maps_are_equal_whatever_their_revisions() {
+        let (g, _) = map_with(&["A"]);
+        let rebuilt =
+            MapGraph::from_parts(g.map().clone(), g.nodes().to_vec(), g.edges().to_vec()).unwrap();
+        assert_ne!(rebuilt.revision(), g.revision());
+        assert_eq!(rebuilt, g);
     }
 }
