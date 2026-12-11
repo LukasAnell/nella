@@ -55,6 +55,17 @@ const LINK_GRAB: f32 = 6.;
 /// graph units.
 const DASH: f32 = 6.;
 const DASH_GAP: f32 = 4.;
+
+/// Below this zoom a concept's title is too small to read (a 14-unit font is
+/// under 6 pixels), so it isn't painted.
+const MIN_TITLE_ZOOM: f32 = 0.4;
+
+/// The length of a dash and of the gap after it, in graph units, at `zoom`:
+/// as long as they are at 100%, but never shorter than that on screen, so a
+/// zoomed-out related link has few dashes, not many tiny ones.
+fn dash_pattern(zoom: f32) -> (f32, f32) {
+    (DASH.max(DASH / zoom), DASH_GAP.max(DASH_GAP / zoom))
+}
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 3.;
 
@@ -860,13 +871,14 @@ impl Scene {
         // All the dashes are pieces of one path: building and painting a
         // path of its own for each dash cost most of a frame on a map with
         // many related links.
+        let (dash, gap) = dash_pattern(view.zoom);
         let mut dashes = PathBuilder::stroke(px(width * view.zoom));
         let mut start = 0.;
         while start < length {
-            let end = (start + DASH).min(length);
+            let end = (start + dash).min(length);
             dashes.move_to(view.to_screen(origin, at(start)));
             dashes.line_to(view.to_screen(origin, at(end)));
-            start += DASH + DASH_GAP;
+            start += dash + gap;
         }
         if let Ok(path) = dashes.build() {
             window.paint_path(path, color);
@@ -1017,6 +1029,10 @@ impl Scene {
             if self.editing == Some(i) {
                 continue;
             }
+            // Too small to read: not worth shaping a thousand titles.
+            if z < MIN_TITLE_ZOOM {
+                continue;
+            }
 
             // One line: imported titles may contain line breaks, which
             // `shape_line` doesn't accept.
@@ -1154,8 +1170,8 @@ mod tests {
     // `gpui_kit::*`), which then takes the place of `#[test]`.
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
-        NODE_W, Pos, Side, Viewport, anchors, fade, handle_at, link_gesture, link_in_view,
-        link_path, node_in_view, path_in_view, split_arrow, tint_color,
+        NODE_W, Pos, Side, Viewport, anchors, dash_pattern, fade, handle_at, link_gesture,
+        link_in_view, link_path, node_in_view, path_in_view, split_arrow, tint_color,
     };
     use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
@@ -1510,5 +1526,15 @@ mod tests {
         // One that runs along a side, outside or inside it.
         assert!(!path_in_view(view, &[(-50., -50.), (-50., 400.)]));
         assert!(path_in_view(view, &[(250., -50.), (250., 400.)]));
+    }
+
+    #[test]
+    fn dashes_keep_their_size_on_screen_when_zoomed_out() {
+        // At 100% and above they are 6 units long with a gap of 4.
+        assert_eq!(dash_pattern(1.), (6., 4.));
+        assert_eq!(dash_pattern(3.), (6., 4.));
+        // Below that they grow in graph units, so they stay 6 and 4 pixels.
+        assert_eq!(dash_pattern(0.5), (12., 8.));
+        assert_eq!(dash_pattern(0.25), (24., 16.));
     }
 }
