@@ -50,8 +50,6 @@ const HANDLE_R: f32 = 5.;
 const HANDLE_GRAB: f32 = 8.;
 /// A click this close to a link (in pixels) selects it.
 const LINK_GRAB: f32 = 6.;
-/// Straight pieces a link's curve is split into for hit-testing.
-const LINK_SAMPLES: usize = 24;
 /// A related link is drawn as dashes this long, with gaps this long, in
 /// graph units.
 const DASH: f32 = 6.;
@@ -139,8 +137,9 @@ pub fn nodes_in_box(graph: &MapGraph, a: Pos, b: Pos) -> impl Iterator<Item = Uu
         .map(|n| n.id)
 }
 
-/// Where a concept's link handle sits: the middle of its bottom edge, where
-/// its outgoing links start.
+/// Where a concept's link handle sits: the middle of its bottom edge. A link
+/// dragged out of it follows the pointer from here; the finished link may
+/// leave from another side (see [`link_ends`]).
 fn handle_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y + NODE_H)
 }
@@ -156,9 +155,40 @@ fn node_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y + NODE_H / 2.)
 }
 
-/// Where links into a concept end: the middle of its top edge.
-fn top_center(x: f32, y: f32) -> Pos {
-    (x + NODE_W / 2., y)
+/// The middle of each of a concept's four sides (top, bottom, left, right):
+/// where a link can meet it.
+fn side_midpoints(x: f32, y: f32) -> [Pos; 4] {
+    [
+        (x + NODE_W / 2., y),
+        (x + NODE_W / 2., y + NODE_H),
+        (x, y + NODE_H / 2.),
+        (x + NODE_W, y + NODE_H / 2.),
+    ]
+}
+
+/// The square of the distance between two points.
+fn distance2(a: Pos, b: Pos) -> f32 {
+    (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)
+}
+
+/// The middle of the side of the concept at `(x, y)` that is nearest to `p`.
+fn nearest_side((x, y): Pos, p: Pos) -> Pos {
+    side_midpoints(x, y)
+        .into_iter()
+        .min_by(|&a, &b| distance2(a, p).total_cmp(&distance2(b, p)))
+        .unwrap_or(p)
+}
+
+/// Where a requires-link runs: from the prerequisite at `from` to the
+/// dependent at `to` (their top-left corners), between the two side middles,
+/// one on each concept, that lie closest together. The arrow tip is the
+/// second point.
+fn link_ends(from: Pos, to: Pos) -> (Pos, Pos) {
+    side_midpoints(from.0, from.1)
+        .into_iter()
+        .map(|a| (a, nearest_side(to, a)))
+        .min_by(|a, b| distance2(a.0, a.1).total_cmp(&distance2(b.0, b.1)))
+        .unwrap_or((from, to))
 }
 
 /// Which link handle of `node` a graph-space point is on, if any: the one
@@ -176,25 +206,6 @@ pub fn handle_at(node: &Node, (x, y): Pos, zoom: f32) -> Option<EdgeKind> {
     }
 }
 
-/// The curve a link is drawn along, from `from` (bottom of the
-/// prerequisite) towards `to` (top of the dependent, where the arrow tip
-/// touches): start, two control points, and the arrow's base.
-fn link_curve(from: Pos, to: Pos) -> [Pos; 4] {
-    let tip = (to.0, to.1 - ARROW);
-    let bend = ((tip.1 - from.1).abs() / 2.).max(20.);
-    [from, (from.0, from.1 + bend), (tip.0, tip.1 - bend), tip]
-}
-
-/// The point at `t` (0 to 1) along a cubic bezier curve.
-fn bezier([p0, p1, p2, p3]: [Pos; 4], t: f32) -> Pos {
-    let u = 1. - t;
-    let (a, b, c, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
-    (
-        a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
-        a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
-    )
-}
-
 /// Distance from `p` to the line segment from `a` to `b`.
 fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -207,9 +218,9 @@ fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
     ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
 }
 
-/// The link under a graph-space point: within a few pixels of its curve or
-/// arrow (a related link: of its line). Later links win, as they paint on
-/// top. Call after [`hit_test`]: nodes paint over links.
+/// The link under a graph-space point: within a few pixels of its line.
+/// Later links win, as they paint on top. Call after [`hit_test`]: nodes
+/// paint over links.
 pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
     let reach = LINK_GRAB / zoom;
     graph
@@ -220,19 +231,12 @@ pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
             let (Some(a), Some(b)) = (graph.node(edge.from_node), graph.node(edge.to_node)) else {
                 return false;
             };
-            if edge.kind == EdgeKind::Related {
-                return distance_to_segment(at, node_center(a.x, a.y), node_center(b.x, b.y))
-                    <= reach;
-            }
-            let to = top_center(b.x, b.y);
-            let curve = link_curve(handle_center(a.x, a.y), to);
-            let points: Vec<Pos> = (0..=LINK_SAMPLES)
-                .map(|i| bezier(curve, i as f32 / LINK_SAMPLES as f32))
-                .chain([to])
-                .collect();
-            points
-                .windows(2)
-                .any(|w| distance_to_segment(at, w[0], w[1]) <= reach)
+            let (from, to) = if edge.kind == EdgeKind::Related {
+                (node_center(a.x, a.y), node_center(b.x, b.y))
+            } else {
+                link_ends((a.x, a.y), (b.x, b.y))
+            };
+            distance_to_segment(at, from, to) <= reach
         })
         .map(|edge| edge.id)
 }
@@ -283,12 +287,21 @@ pub struct Colors {
     background: Hsla,
 }
 
+/// How much of the text colour a concept's outline takes on, mixed into the
+/// canvas colour. The themes' own `border` is a faint 1.3 to 1.6 : 1 against
+/// the canvas (Soft Light the faintest), too weak to read a concept's shape;
+/// at this share the outline is 3 : 1 or better in every theme we ship (the
+/// WCAG minimum for the edge of an interface part).
+const OUTLINE_STRENGTH: f32 = 0.55;
+
 impl Colors {
     pub fn new(theme: &Theme) -> Self {
         Self {
             node: theme.secondary,
             node_hover: theme.secondary_hover,
-            border: theme.border,
+            border: theme
+                .background
+                .blend(theme.foreground.opacity(OUTLINE_STRENGTH)),
             text: theme.foreground,
             edge: theme.muted_foreground,
             accent: theme.primary,
@@ -408,8 +421,8 @@ impl Scene {
         }
     }
 
-    /// A link curving down from `from` (bottom of the prerequisite) to an
-    /// arrow tip at `to` (top of the dependent), both in graph space.
+    /// A straight link from `from` to an arrow tip at `to`, both in graph
+    /// space; the arrowhead points along the line.
     fn paint_link(
         &self,
         origin: Point<Pixels>,
@@ -419,23 +432,30 @@ impl Scene {
         window: &mut Window,
     ) {
         let view = self.viewport;
-        let [start, control_a, control_b, tip] = link_curve(from, to);
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length <= f32::EPSILON {
+            return;
+        }
+        let (ux, uy) = (dx / length, dy / length);
+        // The line stops where the arrowhead starts; a link shorter than the
+        // head is all head.
+        let back = ARROW.min(length);
+        let base = (to.0 - ux * back, to.1 - uy * back);
 
         let mut line = PathBuilder::stroke(px(width * view.zoom));
-        line.move_to(view.to_screen(origin, start));
-        line.cubic_bezier_to(
-            view.to_screen(origin, tip),
-            view.to_screen(origin, control_a),
-            view.to_screen(origin, control_b),
-        );
+        line.move_to(view.to_screen(origin, from));
+        line.line_to(view.to_screen(origin, base));
         if let Ok(path) = line.build() {
             window.paint_path(path, color);
         }
 
+        // The head's two back corners sit 5 units either side of the line.
+        let (sx, sy) = (-uy * 5., ux * 5.);
         let mut head = PathBuilder::fill();
         head.move_to(view.to_screen(origin, to));
-        head.line_to(view.to_screen(origin, (to.0 - 5., tip.1)));
-        head.line_to(view.to_screen(origin, (to.0 + 5., tip.1)));
+        head.line_to(view.to_screen(origin, (base.0 + sx, base.1 + sy)));
+        head.line_to(view.to_screen(origin, (base.0 - sx, base.1 - sy)));
         head.close();
         if let Ok(path) = head.build() {
             window.paint_path(path, color);
@@ -494,7 +514,7 @@ impl Scene {
                 let ends = (node_center(ax, ay), node_center(bx, by));
                 self.paint_dashed(origin, ends, color, width, window);
             } else {
-                let ends = (handle_center(ax, ay), top_center(bx, by));
+                let ends = link_ends((ax, ay), (bx, by));
                 self.paint_link(origin, ends, color, width, window);
             }
         }
@@ -636,26 +656,31 @@ impl Scene {
         // A link being dragged: snaps to an allowed target, red over a
         // refused one, otherwise follows the pointer.
         if let Some(link) = &self.link {
-            let (fx, fy) = self.positions[link.from];
+            let from = self.positions[link.from];
             let related = link.kind == EdgeKind::Related;
-            let (end, color) = match link.target {
-                Some((target, true)) => {
-                    let (tx, ty) = self.positions[target];
-                    let end = if related {
-                        node_center(tx, ty)
-                    } else {
-                        top_center(tx, ty)
-                    };
-                    (end, self.colors.accent)
-                }
-                Some((_, false)) => (link.to, self.colors.danger),
-                None => (link.to, self.colors.edge),
+            let color = match link.target {
+                Some((_, true)) => self.colors.accent,
+                Some((_, false)) => self.colors.danger,
+                None => self.colors.edge,
             };
             if related {
-                let ends = (related_handle_center(fx, fy), end);
+                let end = match link.target {
+                    Some((target, true)) => {
+                        let (tx, ty) = self.positions[target];
+                        node_center(tx, ty)
+                    }
+                    _ => link.to,
+                };
+                let ends = (related_handle_center(from.0, from.1), end);
                 self.paint_dashed(origin, ends, color, 2., window);
             } else {
-                self.paint_link(origin, (handle_center(fx, fy), end), color, 2., window);
+                // Over an allowed target it shows the link as it will be
+                // drawn; otherwise it follows the pointer from the handle.
+                let ends = match link.target {
+                    Some((target, true)) => link_ends(from, self.positions[target]),
+                    _ => (handle_center(from.0, from.1), link.to),
+                };
+                self.paint_link(origin, ends, color, 2., window);
             }
         }
 
@@ -695,7 +720,7 @@ impl Scene {
 mod tests {
     // Not `use super::*`: that would bring in gpui's own `test` macro (through
     // `gpui_kit::*`), which then takes the place of `#[test]`.
-    use super::{FADE_FLOOR, FADE_FULL_AT, fade};
+    use super::{FADE_FLOOR, FADE_FULL_AT, NODE_H, NODE_W, Pos, fade, link_ends};
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6
@@ -732,5 +757,31 @@ mod tests {
             assert!(now >= last);
             last = now;
         }
+    }
+
+    fn same(a: Pos, b: Pos) -> bool {
+        near(a.0, b.0) && near(a.1, b.1)
+    }
+
+    #[test]
+    fn a_dependent_straight_below_is_joined_bottom_to_top() {
+        let (from, to) = link_ends((0., 0.), (0., 100.));
+        assert!(same(from, (NODE_W / 2., NODE_H)));
+        assert!(same(to, (NODE_W / 2., 100.)));
+    }
+
+    #[test]
+    fn a_dependent_straight_above_is_joined_top_to_bottom() {
+        let (from, to) = link_ends((0., 0.), (0., -100.));
+        assert!(same(from, (NODE_W / 2., 0.)));
+        assert!(same(to, (NODE_W / 2., -100. + NODE_H)));
+    }
+
+    #[test]
+    fn a_dependent_beside_is_joined_right_to_left() {
+        // A little lower, too: the sides still lie closest together.
+        let (from, to) = link_ends((0., 0.), (200., 40.));
+        assert!(same(from, (NODE_W, NODE_H / 2.)));
+        assert!(same(to, (200., 40. + NODE_H / 2.)));
     }
 }

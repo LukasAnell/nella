@@ -631,13 +631,18 @@ impl Editor {
         let id = open.history.add_node(&mut open.graph, NEW_CONCEPT, x, y);
         open.selected = Selection::node(id);
         self.save_open(window, cx);
-        self.start_rename(id, window, cx);
+        self.start_rename(id, true, window, cx);
     }
 
-    /// Opens the title field over concept `id`, with the title selected so
-    /// typing replaces it. Enter (or clicking elsewhere) keeps the new title,
-    /// Escape drops it. Finishes any other rename first.
-    fn start_rename(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the title field over concept `id` and puts the cursor in it.
+    /// Enter (or clicking elsewhere) keeps the new title, Escape drops it.
+    /// Finishes any other rename first.
+    ///
+    /// For a concept just added (`fresh`) the field starts empty and shows the
+    /// placeholder title in grey, so typing needs no deleting; leaving it
+    /// empty keeps that title. Otherwise the field holds the current title,
+    /// selected so typing replaces it.
+    fn start_rename(&mut self, id: Uuid, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(window, cx);
         let Some(title) = self
             .open
@@ -647,7 +652,13 @@ impl Editor {
         else {
             return;
         };
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let input = cx.new(|cx| {
+            if fresh {
+                InputState::new(window, cx).placeholder(title)
+            } else {
+                InputState::new(window, cx).default_value(title)
+            }
+        });
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.commit_rename(window, cx);
@@ -855,7 +866,7 @@ impl Editor {
             Some(&id) if count == 1 => menu
                 .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                     editor
-                        .update(cx, |this, cx| this.start_rename(id, window, cx))
+                        .update(cx, |this, cx| this.start_rename(id, false, window, cx))
                         .ok();
                 }))
                 .item(
@@ -996,7 +1007,7 @@ impl Editor {
         let shift = event.modifiers.shift;
         match graph_view::hit_test(&open.graph, &open.selected.nodes, at) {
             Some(id) if event.click_count == 2 => {
-                self.start_rename(id, window, cx);
+                self.start_rename(id, false, window, cx);
                 return;
             }
             Some(id) if shift => open.selected.toggle(id),
