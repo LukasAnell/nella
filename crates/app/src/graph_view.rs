@@ -915,8 +915,15 @@ pub struct SceneCache {
     content: Option<Rc<SceneContent>>,
     /// `MapGraph::revision` and the positions.
     positions: Option<(u64, Rc<Vec<Pos>>)>,
-    /// `MapGraph::structure`, the standings they came from, and the states.
-    states: Option<(u64, Rc<HashMap<Uuid, Standing>>, Rc<Vec<State>>)>,
+    states: Option<SceneStates>,
+}
+
+/// The state of every concept, with what it was worked out from.
+struct SceneStates {
+    /// `MapGraph::structure`.
+    structure: u64,
+    standings: Rc<HashMap<Uuid, Standing>>,
+    states: Rc<Vec<State>>,
 }
 
 impl SceneCache {
@@ -952,10 +959,11 @@ impl SceneCache {
         standings: &Rc<HashMap<Uuid, Standing>>,
     ) -> Rc<Vec<State>> {
         match &self.states {
-            Some((structure, from, states))
-                if *structure == graph.structure() && Rc::ptr_eq(from, standings) =>
+            Some(kept)
+                if kept.structure == graph.structure()
+                    && Rc::ptr_eq(&kept.standings, standings) =>
             {
-                Rc::clone(states)
+                Rc::clone(&kept.states)
             }
             _ => {
                 let states: Rc<Vec<State>> = Rc::new(
@@ -965,7 +973,11 @@ impl SceneCache {
                         .map(|n| standings.get(&n.id).map_or(State::Open, |s| s.state))
                         .collect(),
                 );
-                self.states = Some((graph.structure(), Rc::clone(standings), Rc::clone(&states)));
+                self.states = Some(SceneStates {
+                    structure: graph.structure(),
+                    standings: Rc::clone(standings),
+                    states: Rc::clone(&states),
+                });
                 states
             }
         }
