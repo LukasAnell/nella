@@ -836,8 +836,13 @@ impl Editor {
             Some(id) if open.selected.nodes.contains(&id) => {}
             Some(id) => open.selected = Selection::node(id),
             None => {
-                open.selected = graph_view::hit_link(&open.graph, at, open.viewport.zoom)
-                    .map_or_else(Selection::default, Selection::link);
+                open.selected = graph_view::hit_link(
+                    &open.graph,
+                    self.settings.link_style(),
+                    at,
+                    open.viewport.zoom,
+                )
+                .map_or_else(Selection::default, Selection::link);
             }
         }
         open.menu_at = at;
@@ -1030,7 +1035,12 @@ impl Editor {
                 });
             }
             None => {
-                let link = graph_view::hit_link(&open.graph, at, open.viewport.zoom);
+                let link = graph_view::hit_link(
+                    &open.graph,
+                    self.settings.link_style(),
+                    at,
+                    open.viewport.zoom,
+                );
                 if link.is_none() && event.click_count == 2 {
                     self.add_concept(at, window, cx);
                     return;
@@ -1286,8 +1296,15 @@ impl Editor {
                 Some(Drag::SelectBox { start, end, .. }) => Some((*start, *end)),
                 _ => None,
             },
+            renaming: open.renaming.as_ref().map(|r| r.id),
         };
-        let scene = Scene::new(&open.graph, open.viewport, &marks, Colors::new(theme));
+        let scene = Scene::new(
+            &open.graph,
+            open.viewport,
+            &marks,
+            self.settings.link_style(),
+            Colors::new(theme),
+        );
         let selected = match open.selected.nodes.len() {
             0 | 1 => String::new(),
             n => format!(" · {n} selected"),

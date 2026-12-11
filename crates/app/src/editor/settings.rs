@@ -17,7 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 use nella_core::schedule::Scheduler;
 use nella_core::settings::{
-    MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT, ThemeChoice,
+    LinkStyle, MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT, ThemeChoice,
 };
 
 use super::{Editor, report};
@@ -37,6 +37,8 @@ struct Fields {
     allow_paste: Rc<Cell<bool>>,
     /// The chosen theme, kept like `allow_paste`.
     theme: Rc<Cell<ThemeChoice>>,
+    /// The chosen link style, kept like `allow_paste`.
+    link_style: Rc<Cell<LinkStyle>>,
 }
 
 /// The themes in the order the dialog lists them, with their labels.
@@ -46,6 +48,13 @@ const THEMES: [(ThemeChoice, &str); 5] = [
     (ThemeChoice::Dark, "Dark"),
     (ThemeChoice::NightMarket, "Night Market"),
     (ThemeChoice::Tsukimi, "Tsukimi"),
+];
+
+/// The link styles in the order the dialog lists them, with their labels.
+const LINK_STYLES: [(LinkStyle, &str); 3] = [
+    (LinkStyle::Straight, "Straight"),
+    (LinkStyle::Curved, "Curved"),
+    (LinkStyle::Boxy, "Boxy"),
 ];
 
 /// Environment variable with the Gemini API key: used when Settings has none.
@@ -144,6 +153,7 @@ impl Editor {
         settings.set_review_timer_minutes(timer);
         settings.set_retention_percent(retention);
         settings.set_theme(fields.theme.get());
+        settings.set_link_style(fields.link_style.get());
         if let Err(e) = settings.save(path) {
             report(window, cx, format!("Couldn't save the settings: {e}"));
             return false;
@@ -208,6 +218,7 @@ impl Editor {
             retention,
             allow_paste: Rc::new(Cell::new(self.settings.allow_paste())),
             theme: Rc::new(Cell::new(self.settings.theme())),
+            link_style: Rc::new(Cell::new(self.settings.link_style())),
         };
         // Enter in any field does the same as the Save button.
         for field in [&fields.key, &fields.model, &fields.timer, &fields.retention] {
@@ -243,6 +254,7 @@ impl Editor {
             let (fields_for_ok, editor) = (fields.clone(), editor.clone());
             let paste_state = fields.allow_paste.clone();
             let theme_state = fields.theme.clone();
+            let link_state = fields.link_style.clone();
             dialog
                 .title("Settings")
                 .w(px(520.))
@@ -268,6 +280,24 @@ impl Editor {
                                 }),
                         )
                         .child(note("Applied when you save.".to_string()))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Links"))
+                        .child(
+                            RadioGroup::horizontal("link-style")
+                                .children(LINK_STYLES.map(|(_, label)| label))
+                                .selected_index(
+                                    LINK_STYLES
+                                        .iter()
+                                        .position(|(style, _)| *style == link_state.get()),
+                                )
+                                .on_click({
+                                    let link_state = link_state.clone();
+                                    move |ix, window, _| {
+                                        link_state.set(LINK_STYLES[*ix].0);
+                                        // The dialog is rebuilt on a redraw.
+                                        window.refresh();
+                                    }
+                                }),
+                        )
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)

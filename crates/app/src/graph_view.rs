@@ -10,6 +10,7 @@ use nella_core::Uuid;
 /// A point in graph space (unzoomed, unpanned), as stored on nodes.
 pub use nella_core::layout::Pos;
 use nella_core::model::{EdgeKind, MapGraph, Node};
+use nella_core::settings::LinkStyle;
 use nella_core::skill_tree::{Standing, State};
 
 /// Node size in graph units; the same as `layout::Spacing::default()`.
@@ -139,7 +140,7 @@ pub fn nodes_in_box(graph: &MapGraph, a: Pos, b: Pos) -> impl Iterator<Item = Uu
 
 /// Where a concept's link handle sits: the middle of its bottom edge. A link
 /// dragged out of it follows the pointer from here; the finished link may
-/// leave from another side (see [`link_ends`]).
+/// leave from another side (see [`anchors`]).
 fn handle_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y + NODE_H)
 }
@@ -155,14 +156,39 @@ fn node_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y + NODE_H / 2.)
 }
 
-/// The middle of each of a concept's four sides (top, bottom, left, right):
-/// where a link can meet it.
-fn side_midpoints(x: f32, y: f32) -> [Pos; 4] {
+/// A side of a concept.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Side {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Side {
+    /// The direction pointing out of the concept through this side (a unit
+    /// vector).
+    fn outward(self) -> Pos {
+        match self {
+            Self::Top => (0., -1.),
+            Self::Bottom => (0., 1.),
+            Self::Left => (-1., 0.),
+            Self::Right => (1., 0.),
+        }
+    }
+
+    fn is_vertical(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+/// The middle of each of a concept's four sides: where a link can meet it.
+fn sides(x: f32, y: f32) -> [(Pos, Side); 4] {
     [
-        (x + NODE_W / 2., y),
-        (x + NODE_W / 2., y + NODE_H),
-        (x, y + NODE_H / 2.),
-        (x + NODE_W, y + NODE_H / 2.),
+        ((x + NODE_W / 2., y), Side::Top),
+        ((x + NODE_W / 2., y + NODE_H), Side::Bottom),
+        ((x, y + NODE_H / 2.), Side::Left),
+        ((x + NODE_W, y + NODE_H / 2.), Side::Right),
     ]
 }
 
@@ -171,24 +197,136 @@ fn distance2(a: Pos, b: Pos) -> f32 {
     (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)
 }
 
-/// The middle of the side of the concept at `(x, y)` that is nearest to `p`.
-fn nearest_side((x, y): Pos, p: Pos) -> Pos {
-    side_midpoints(x, y)
+/// The side of the concept at `node` (its top-left corner) whose middle is
+/// nearest to `p`.
+fn nearest_side(node: Pos, p: Pos) -> (Pos, Side) {
+    sides(node.0, node.1)
         .into_iter()
-        .min_by(|&a, &b| distance2(a, p).total_cmp(&distance2(b, p)))
-        .unwrap_or(p)
+        .min_by(|a, b| distance2(a.0, p).total_cmp(&distance2(b.0, p)))
+        .unwrap_or((node, Side::Top))
 }
 
-/// Where a requires-link runs: from the prerequisite at `from` to the
-/// dependent at `to` (their top-left corners), between the two side middles,
-/// one on each concept, that lie closest together. The arrow tip is the
-/// second point.
-fn link_ends(from: Pos, to: Pos) -> (Pos, Pos) {
-    side_midpoints(from.0, from.1)
+/// Where a requires-link meets its two concepts: the middles of the two
+/// sides, one on the prerequisite at `from` and one on the dependent at `to`
+/// (top-left corners), that lie closest together. The second is the arrow
+/// tip.
+fn anchors(from: Pos, to: Pos) -> ((Pos, Side), (Pos, Side)) {
+    sides(from.0, from.1)
         .into_iter()
-        .map(|a| (a, nearest_side(to, a)))
-        .min_by(|a, b| distance2(a.0, a.1).total_cmp(&distance2(b.0, b.1)))
-        .unwrap_or((from, to))
+        .map(|a| (a, nearest_side(to, a.0)))
+        .min_by(|a, b| distance2(a.0.0, a.1.0).total_cmp(&distance2(b.0.0, b.1.0)))
+        .unwrap_or(((from, Side::Top), (to, Side::Top)))
+}
+
+/// The points a requires-link of the given style passes through, from the
+/// prerequisite at `from` to the dependent at `to` (top-left corners); the
+/// last point is the arrow tip. Every style joins the nearest sides.
+fn link_path(style: LinkStyle, from: Pos, to: Pos) -> Vec<Pos> {
+    let (a, b) = anchors(from, to);
+    match style {
+        LinkStyle::Straight => vec![a.0, b.0],
+        LinkStyle::Curved => curve(a, b),
+        LinkStyle::Boxy => boxy(a, b).unwrap_or_else(|| vec![a.0, b.0]),
+    }
+}
+
+/// Straight pieces a curved link is split into.
+const CURVE_STEPS: usize = 32;
+
+/// A smooth curve from `a` to `b` that leaves and enters at right angles to
+/// their sides.
+fn curve((a, side_a): (Pos, Side), (b, side_b): (Pos, Side)) -> Vec<Pos> {
+    let reach = (distance2(a, b).sqrt() * 0.4).max(20.);
+    let (out_a, out_b) = (side_a.outward(), side_b.outward());
+    let control_a = (a.0 + out_a.0 * reach, a.1 + out_a.1 * reach);
+    let control_b = (b.0 + out_b.0 * reach, b.1 + out_b.1 * reach);
+    (0..=CURVE_STEPS)
+        .map(|i| {
+            let t = i as f32 / CURVE_STEPS as f32;
+            let u = 1. - t;
+            let (w0, w1, w2, w3) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+            (
+                w0 * a.0 + w1 * control_a.0 + w2 * control_b.0 + w3 * b.0,
+                w0 * a.1 + w1 * control_a.1 + w2 * control_b.1 + w3 * b.1,
+            )
+        })
+        .collect()
+}
+
+/// A link of horizontal and vertical pieces from `a` to `b`: one bend when
+/// one side is on top or bottom and the other on the left or right, two when
+/// both are alike. `None` when the sides don't face each other (the arrow
+/// would have to turn back on itself); the caller then draws a straight line.
+fn boxy((a, side_a): (Pos, Side), (b, side_b): (Pos, Side)) -> Option<Vec<Pos>> {
+    let (out_a, out_b) = (side_a.outward(), side_b.outward());
+    // `b` must lie beyond `a`'s side, and `a` beyond `b`'s.
+    let ahead = (b.0 - a.0) * out_a.0 + (b.1 - a.1) * out_a.1;
+    let behind = (a.0 - b.0) * out_b.0 + (a.1 - b.1) * out_b.1;
+    if ahead <= 0. || behind <= 0. {
+        return None;
+    }
+    let bends = match (side_a.is_vertical(), side_b.is_vertical()) {
+        (true, true) => {
+            let middle = (a.1 + b.1) / 2.;
+            vec![(a.0, middle), (b.0, middle)]
+        }
+        (false, false) => {
+            let middle = (a.0 + b.0) / 2.;
+            vec![(middle, a.1), (middle, b.1)]
+        }
+        (true, false) => vec![(a.0, b.1)],
+        (false, true) => vec![(b.0, a.1)],
+    };
+    // When the two concepts line up, the bends fall on the straight line
+    // between the ends and add nothing: leave them out.
+    let points: Vec<Pos> = [a].into_iter().chain(bends).chain([b]).collect();
+    let mut path = vec![a];
+    for pair in points.windows(2).skip(1) {
+        let (here, next) = (pair[0], pair[1]);
+        let last = path[path.len() - 1];
+        let in_line = |p: Pos, q: Pos, r: Pos| {
+            ((p.0 - q.0).abs() < 0.5 && (q.0 - r.0).abs() < 0.5)
+                || ((p.1 - q.1).abs() < 0.5 && (q.1 - r.1).abs() < 0.5)
+        };
+        if distance2(last, here) > 0.25 && !in_line(last, here, next) {
+            path.push(here);
+        }
+    }
+    path.push(b);
+    Some(path)
+}
+
+/// Splits a path into the line to stroke and the arrowhead: the points up to
+/// where the head starts, the tip, and the direction the head points (a unit
+/// vector along the path's last piece). `None` for a path with no length.
+fn split_arrow(path: &[Pos]) -> Option<(Vec<Pos>, Pos, Pos)> {
+    let &tip = path.last()?;
+    let before = path.iter().rev().find(|&&p| distance2(p, tip) > 1e-6)?;
+    let length = distance2(*before, tip).sqrt();
+    let direction = ((tip.0 - before.0) / length, (tip.1 - before.1) / length);
+
+    // Cut `ARROW` units off the end of the line.
+    let mut line = path.to_vec();
+    let mut left = ARROW;
+    while line.len() > 1 {
+        let end = line[line.len() - 1];
+        let previous = line[line.len() - 2];
+        let piece = distance2(previous, end).sqrt();
+        if piece > left {
+            let keep = (piece - left) / piece;
+            let shortened = (
+                previous.0 + (end.0 - previous.0) * keep,
+                previous.1 + (end.1 - previous.1) * keep,
+            );
+            if let Some(last) = line.last_mut() {
+                *last = shortened;
+            }
+            break;
+        }
+        left -= piece;
+        line.pop();
+    }
+    Some((line, tip, direction))
 }
 
 /// Which link handle of `node` a graph-space point is on, if any: the one
@@ -221,7 +359,7 @@ fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
 /// The link under a graph-space point: within a few pixels of its line.
 /// Later links win, as they paint on top. Call after [`hit_test`]: nodes
 /// paint over links.
-pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
+pub fn hit_link(graph: &MapGraph, style: LinkStyle, at: Pos, zoom: f32) -> Option<Uuid> {
     let reach = LINK_GRAB / zoom;
     graph
         .edges()
@@ -231,12 +369,13 @@ pub fn hit_link(graph: &MapGraph, at: Pos, zoom: f32) -> Option<Uuid> {
             let (Some(a), Some(b)) = (graph.node(edge.from_node), graph.node(edge.to_node)) else {
                 return false;
             };
-            let (from, to) = if edge.kind == EdgeKind::Related {
-                (node_center(a.x, a.y), node_center(b.x, b.y))
+            let path = if edge.kind == EdgeKind::Related {
+                vec![node_center(a.x, a.y), node_center(b.x, b.y)]
             } else {
-                link_ends((a.x, a.y), (b.x, b.y))
+                link_path(style, (a.x, a.y), (b.x, b.y))
             };
-            distance_to_segment(at, from, to) <= reach
+            path.windows(2)
+                .any(|w| distance_to_segment(at, w[0], w[1]) <= reach)
         })
         .map(|edge| edge.id)
 }
@@ -272,6 +411,9 @@ pub struct Marks<'a> {
     pub link: Option<LinkPreview>,
     /// Two opposite corners of the selection box being dragged (graph space).
     pub selection_box: Option<(Pos, Pos)>,
+    /// The concept whose title is being edited in a field over it: its own
+    /// title is left out, or it would show through the field.
+    pub renaming: Option<Uuid>,
 }
 
 #[derive(Clone, Copy)]
@@ -344,11 +486,21 @@ pub struct Scene {
     handles: Vec<usize>,
     link: Option<ScenePreview>,
     selection_box: Option<(Pos, Pos)>,
+    /// Index of the concept being renamed, whose title isn't painted.
+    editing: Option<usize>,
+    /// How requires-links are drawn.
+    style: LinkStyle,
     colors: Colors,
 }
 
 impl Scene {
-    pub fn new(graph: &MapGraph, viewport: Viewport, marks: &Marks<'_>, colors: Colors) -> Self {
+    pub fn new(
+        graph: &MapGraph,
+        viewport: Viewport,
+        marks: &Marks<'_>,
+        style: LinkStyle,
+        colors: Colors,
+    ) -> Self {
         let index: HashMap<Uuid, usize> = graph
             .nodes()
             .iter()
@@ -417,43 +569,45 @@ impl Scene {
                 .collect(),
             link,
             selection_box: marks.selection_box,
+            editing: find(marks.renaming),
+            style,
             colors,
         }
     }
 
-    /// A straight link from `from` to an arrow tip at `to`, both in graph
-    /// space; the arrowhead points along the line.
+    /// A requires-link along `path` (graph space) with an arrowhead at its
+    /// last point, pointing the way the path's last piece runs.
     fn paint_link(
         &self,
         origin: Point<Pixels>,
-        (from, to): (Pos, Pos),
+        path: &[Pos],
         color: Hsla,
         width: f32,
         window: &mut Window,
     ) {
         let view = self.viewport;
-        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-        let length = (dx * dx + dy * dy).sqrt();
-        if length <= f32::EPSILON {
+        let Some((line, tip, (ux, uy))) = split_arrow(path) else {
             return;
-        }
-        let (ux, uy) = (dx / length, dy / length);
-        // The line stops where the arrowhead starts; a link shorter than the
-        // head is all head.
-        let back = ARROW.min(length);
-        let base = (to.0 - ux * back, to.1 - uy * back);
+        };
 
-        let mut line = PathBuilder::stroke(px(width * view.zoom));
-        line.move_to(view.to_screen(origin, from));
-        line.line_to(view.to_screen(origin, base));
-        if let Ok(path) = line.build() {
-            window.paint_path(path, color);
+        if let Some((&first, rest)) = line.split_first()
+            && !rest.is_empty()
+        {
+            let mut stroke = PathBuilder::stroke(px(width * view.zoom));
+            stroke.move_to(view.to_screen(origin, first));
+            for &point in rest {
+                stroke.line_to(view.to_screen(origin, point));
+            }
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, color);
+            }
         }
 
         // The head's two back corners sit 5 units either side of the line.
+        let base = (tip.0 - ux * ARROW, tip.1 - uy * ARROW);
         let (sx, sy) = (-uy * 5., ux * 5.);
         let mut head = PathBuilder::fill();
-        head.move_to(view.to_screen(origin, to));
+        head.move_to(view.to_screen(origin, tip));
         head.line_to(view.to_screen(origin, (base.0 + sx, base.1 + sy)));
         head.line_to(view.to_screen(origin, (base.0 - sx, base.1 - sy)));
         head.close();
@@ -514,8 +668,8 @@ impl Scene {
                 let ends = (node_center(ax, ay), node_center(bx, by));
                 self.paint_dashed(origin, ends, color, width, window);
             } else {
-                let ends = link_ends((ax, ay), (bx, by));
-                self.paint_link(origin, ends, color, width, window);
+                let path = link_path(self.style, (ax, ay), (bx, by));
+                self.paint_link(origin, &path, color, width, window);
             }
         }
 
@@ -592,6 +746,11 @@ impl Scene {
                     self.colors.warning,
                     BorderStyle::Solid,
                 ));
+            }
+
+            // The title field over a concept being renamed draws the text.
+            if self.editing == Some(i) {
+                continue;
             }
 
             // One line: imported titles may contain line breaks, which
@@ -676,11 +835,11 @@ impl Scene {
             } else {
                 // Over an allowed target it shows the link as it will be
                 // drawn; otherwise it follows the pointer from the handle.
-                let ends = match link.target {
-                    Some((target, true)) => link_ends(from, self.positions[target]),
-                    _ => (handle_center(from.0, from.1), link.to),
+                let path = match link.target {
+                    Some((target, true)) => link_path(self.style, from, self.positions[target]),
+                    _ => vec![handle_center(from.0, from.1), link.to],
                 };
-                self.paint_link(origin, ends, color, 2., window);
+                self.paint_link(origin, &path, color, 2., window);
             }
         }
 
@@ -720,7 +879,10 @@ impl Scene {
 mod tests {
     // Not `use super::*`: that would bring in gpui's own `test` macro (through
     // `gpui_kit::*`), which then takes the place of `#[test]`.
-    use super::{FADE_FLOOR, FADE_FULL_AT, NODE_H, NODE_W, Pos, fade, link_ends};
+    use super::{
+        FADE_FLOOR, FADE_FULL_AT, LinkStyle, NODE_H, NODE_W, Pos, Side, anchors, fade, link_path,
+        split_arrow,
+    };
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6
@@ -765,23 +927,93 @@ mod tests {
 
     #[test]
     fn a_dependent_straight_below_is_joined_bottom_to_top() {
-        let (from, to) = link_ends((0., 0.), (0., 100.));
+        let ((from, side), (to, other)) = anchors((0., 0.), (0., 100.));
         assert!(same(from, (NODE_W / 2., NODE_H)));
         assert!(same(to, (NODE_W / 2., 100.)));
+        assert_eq!((side, other), (Side::Bottom, Side::Top));
     }
 
     #[test]
     fn a_dependent_straight_above_is_joined_top_to_bottom() {
-        let (from, to) = link_ends((0., 0.), (0., -100.));
+        let ((from, side), (to, other)) = anchors((0., 0.), (0., -100.));
         assert!(same(from, (NODE_W / 2., 0.)));
         assert!(same(to, (NODE_W / 2., -100. + NODE_H)));
+        assert_eq!((side, other), (Side::Top, Side::Bottom));
     }
 
     #[test]
     fn a_dependent_beside_is_joined_right_to_left() {
         // A little lower, too: the sides still lie closest together.
-        let (from, to) = link_ends((0., 0.), (200., 40.));
+        let ((from, side), (to, other)) = anchors((0., 0.), (200., 40.));
         assert!(same(from, (NODE_W, NODE_H / 2.)));
         assert!(same(to, (200., 40. + NODE_H / 2.)));
+        assert_eq!((side, other), (Side::Right, Side::Left));
+    }
+
+    #[test]
+    fn every_style_runs_from_the_prerequisite_to_the_dependent() {
+        for style in [LinkStyle::Straight, LinkStyle::Curved, LinkStyle::Boxy] {
+            for to in [
+                (0., 100.),
+                (0., -100.),
+                (200., 40.),
+                (-250., 90.),
+                (90., 70.),
+            ] {
+                let ((start, _), (tip, _)) = anchors((0., 0.), to);
+                let path = link_path(style, (0., 0.), to);
+                assert!(same(path[0], start), "{style:?} to {to:?}");
+                assert!(same(*path.last().unwrap(), tip), "{style:?} to {to:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_boxy_link_only_runs_across_and_down() {
+        for to in [
+            (0., 100.),
+            (0., -100.),
+            (200., 40.),
+            (-250., 90.),
+            (90., 70.),
+        ] {
+            let path = link_path(LinkStyle::Boxy, (0., 0.), to);
+            for w in path.windows(2) {
+                assert!(
+                    near(w[0].0, w[1].0) || near(w[0].1, w[1].1),
+                    "a slanted piece going to {to:?}: {path:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_boxy_link_below_and_aside_bends_twice_halfway() {
+        // Bottom to top, 30 across: down to the middle, across, down.
+        let path = link_path(LinkStyle::Boxy, (0., 0.), (30., 100.));
+        assert_eq!(path.len(), 4);
+        let middle = (NODE_H + 100.) / 2.;
+        assert!(same(path[1], (NODE_W / 2., middle)));
+        assert!(same(path[2], (30. + NODE_W / 2., middle)));
+    }
+
+    #[test]
+    fn a_boxy_link_between_concepts_that_line_up_is_one_straight_piece() {
+        let path = link_path(LinkStyle::Boxy, (0., 0.), (0., 100.));
+        assert_eq!(path.len(), 2);
+    }
+
+    #[test]
+    fn the_line_stops_short_of_the_arrowhead_which_points_along_it() {
+        let (line, tip, direction) = split_arrow(&[(0., 0.), (100., 0.)]).unwrap();
+        assert!(same(tip, (100., 0.)));
+        assert!(same(direction, (1., 0.)));
+        assert!(same(*line.last().unwrap(), (100. - super::ARROW, 0.)));
+        // A bent path is cut on its last piece.
+        let (line, _, direction) = split_arrow(&[(0., 0.), (0., 50.), (50., 50.)]).unwrap();
+        assert!(same(direction, (1., 0.)));
+        assert!(same(*line.last().unwrap(), (50. - super::ARROW, 50.)));
+        // A path with no length has no arrow.
+        assert!(split_arrow(&[(5., 5.), (5., 5.)]).is_none());
     }
 }

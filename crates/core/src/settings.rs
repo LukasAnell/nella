@@ -1,5 +1,5 @@
 //! The user's settings: the AI provider's API key and model name, review
-//! options and the colours. Kept in a
+//! options, the colours and how links are drawn. Kept in a
 //! small JSON file of their own (not in the database, so a copy or a future
 //! sync of the database never carries the key). The file is created readable
 //! by its owner only. No GPUI here: the app decides where the file lives.
@@ -31,6 +31,21 @@ pub enum ThemeChoice {
     Tsukimi,
 }
 
+/// How a requires-link is drawn between two concepts. Every style joins the
+/// two nearest sides; the app does the drawing, the settings only remember
+/// which one was chosen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStyle {
+    /// A straight line.
+    #[default]
+    Straight,
+    /// A smooth curve that leaves and enters each side at a right angle.
+    Curved,
+    /// Horizontal and vertical pieces only, with right-angle bends.
+    Boxy,
+}
+
 /// Settings as stored. A field missing from the file reads as "not set", and
 /// a field this version doesn't know is dropped on the next save.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +62,8 @@ pub struct Settings {
     retention_percent: u32,
     /// The colours; Night Market until changed.
     theme: ThemeChoice,
+    /// How requires-links are drawn; straight until changed.
+    link_style: LinkStyle,
 }
 
 /// The longest review timer the settings accept, in minutes.
@@ -174,6 +191,14 @@ impl Settings {
         self.theme = theme;
     }
 
+    pub fn link_style(&self) -> LinkStyle {
+        self.link_style
+    }
+
+    pub fn set_link_style(&mut self, link_style: LinkStyle) {
+        self.link_style = link_style;
+    }
+
     /// Reads the settings file. A file that doesn't exist yet gives the
     /// defaults (nothing set).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
@@ -237,6 +262,7 @@ impl fmt::Debug for Settings {
             .field("review_timer_minutes", &self.review_timer_minutes())
             .field("retention_percent", &self.retention_percent())
             .field("theme", &self.theme())
+            .field("link_style", &self.link_style())
             .finish()
     }
 }
@@ -463,6 +489,33 @@ mod tests {
             s.save(dir.file()).unwrap();
             let text = fs::read_to_string(dir.file()).unwrap();
             assert!(text.contains(&format!(r#""theme": "{name}""#)), "{name}");
+            assert_eq!(Settings::load(dir.file()).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn links_are_straight_until_set() {
+        assert_eq!(Settings::default().link_style(), LinkStyle::Straight);
+        let old: Settings = serde_json::from_str(r#"{"theme": "tsukimi"}"#).unwrap();
+        assert_eq!(old.link_style(), LinkStyle::Straight);
+    }
+
+    #[test]
+    fn the_link_style_is_saved_and_loaded_by_name() {
+        let dir = TempDir::new();
+        for (style, name) in [
+            (LinkStyle::Straight, "straight"),
+            (LinkStyle::Curved, "curved"),
+            (LinkStyle::Boxy, "boxy"),
+        ] {
+            let mut s = filled();
+            s.set_link_style(style);
+            s.save(dir.file()).unwrap();
+            let text = fs::read_to_string(dir.file()).unwrap();
+            assert!(
+                text.contains(&format!(r#""link_style": "{name}""#)),
+                "{name}"
+            );
             assert_eq!(Settings::load(dir.file()).unwrap(), s);
         }
     }
