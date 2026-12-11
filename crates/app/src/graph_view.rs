@@ -495,8 +495,9 @@ pub struct Marks<'a> {
     pub selected_link: Option<Uuid>,
     /// The concepts whose link handles are shown.
     pub handles: Vec<Uuid>,
-    /// Which side the related-link handle is on.
-    pub handle_side: HandleSide,
+    /// Which side each concept's related-link handle is on; one missing
+    /// here is on the right.
+    pub handle_sides: &'a HashMap<Uuid, HandleSide>,
     pub link: Option<LinkPreview>,
     /// Two opposite corners of the selection box being dragged (graph space).
     pub selection_box: Option<(Pos, Pos)>,
@@ -573,7 +574,8 @@ pub struct Scene {
     /// Index into `edges`.
     selected_link: Option<usize>,
     handles: Vec<usize>,
-    handle_side: HandleSide,
+    /// Per node, in `positions` order: the side of its related-link handle.
+    handle_sides: Vec<HandleSide>,
     link: Option<ScenePreview>,
     selection_box: Option<(Pos, Pos)>,
     /// Index of the concept being renamed, whose title isn't painted.
@@ -657,7 +659,11 @@ impl Scene {
                 .iter()
                 .filter_map(|&id| find(Some(id)))
                 .collect(),
-            handle_side: marks.handle_side,
+            handle_sides: graph
+                .nodes()
+                .iter()
+                .map(|n| marks.handle_sides.get(&n.id).copied().unwrap_or_default())
+                .collect(),
             link,
             selection_box: marks.selection_box,
             editing: find(marks.renaming),
@@ -956,7 +962,7 @@ impl Scene {
             let (at, fill) = match kind {
                 EdgeKind::Requires => (handle_center(nx, ny), self.colors.accent),
                 EdgeKind::Related => (
-                    related_handle_center(nx, ny, self.handle_side),
+                    related_handle_center(nx, ny, self.handle_sides[n]),
                     self.colors.edge,
                 ),
             };

@@ -167,9 +167,9 @@ struct OpenMap {
     history: History,
     viewport: Viewport,
     hovered: Option<Uuid>,
-    /// Which side the related-link handle is on: the side of the hovered
-    /// concept the pointer was last nearer to.
-    handle_side: graph_view::HandleSide,
+    /// Which side each concept's related-link handle is on: the side the
+    /// pointer was last nearer to while over that concept.
+    handle_sides: HashMap<Uuid, graph_view::HandleSide>,
     selected: Selection,
     drag: Option<Drag>,
     renaming: Option<Renaming>,
@@ -231,7 +231,7 @@ impl OpenMap {
             history: History::new(),
             viewport: Viewport::default(),
             hovered: None,
-            handle_side: graph_view::HandleSide::default(),
+            handle_sides: HashMap::new(),
             selected: Selection::default(),
             drag: None,
             renaming: None,
@@ -257,6 +257,11 @@ impl OpenMap {
             .filter(|n| self.selected.nodes.contains(&n.id))
             .map(|n| (n.id, (n.x, n.y)))
             .collect()
+    }
+
+    /// The side of a concept's related-link handle.
+    fn handle_side(&self, id: Uuid) -> graph_view::HandleSide {
+        self.handle_sides.get(&id).copied().unwrap_or_default()
     }
 
     /// The concepts that show a link handle: the hovered one, and the
@@ -1014,7 +1019,7 @@ impl Editor {
             .into_iter()
             .filter_map(|id| open.graph.node(id))
             .find_map(|node| {
-                graph_view::handle_at(node, at, open.viewport.zoom, open.handle_side)
+                graph_view::handle_at(node, at, open.viewport.zoom, open.handle_side(node.id))
                     .map(|kind| (node.id, kind))
             });
         if let Some((from, kind)) = handle {
@@ -1113,7 +1118,8 @@ impl Editor {
             .hovered
             .and_then(|id| open.graph.node(id))
             .is_some_and(|node| {
-                graph_view::handle_at(node, at, open.viewport.zoom, open.handle_side).is_some()
+                graph_view::handle_at(node, at, open.viewport.zoom, open.handle_side(node.id))
+                    .is_some()
             });
         let hovered = if on_its_handle {
             open.hovered
@@ -1122,13 +1128,19 @@ impl Editor {
         };
         // The related handle goes to the side the pointer is nearer to; on
         // the handle itself the side stays, so it can't jump away.
-        let side = match hovered.and_then(|id| open.graph.node(id)) {
-            Some(node) if !on_its_handle => graph_view::HandleSide::nearest(node, at),
-            _ => open.handle_side,
-        };
-        if hovered != open.hovered || side != open.handle_side {
-            open.hovered = hovered;
-            open.handle_side = side;
+        let mut changed = hovered != open.hovered;
+        open.hovered = hovered;
+        if let Some(node) = hovered.and_then(|id| open.graph.node(id))
+            && !on_its_handle
+        {
+            let side = graph_view::HandleSide::nearest(node, at);
+            let id = node.id;
+            if side != open.handle_side(id) {
+                open.handle_sides.insert(id, side);
+                changed = true;
+            }
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1317,7 +1329,7 @@ impl Editor {
             selected: &open.selected.nodes,
             selected_link: open.selected.link,
             handles: open.handle_owners(),
-            handle_side: open.handle_side,
+            handle_sides: &open.handle_sides,
             link: match &open.drag {
                 Some(Drag::Link {
                     kind,
