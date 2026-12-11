@@ -17,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
-use nella_core::layout::{self, LayoutError, Spacing};
+use nella_core::layout::{self, Arrangement, LayoutError, Spacing};
 use nella_core::model::{EdgeKind, Map, MapGraph, Tint, now_millis};
 use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
@@ -59,6 +59,15 @@ fn link_options(settings: &Settings) -> graph_view::LinkOptions {
 }
 
 const NEW_CONCEPT: &str = "New concept";
+
+/// The Auto-layout menu: each arrangement with its label.
+const ARRANGEMENTS: [(Arrangement, &str); 5] = [
+    (Arrangement::TopDown, "Top to bottom"),
+    (Arrangement::BottomUp, "Bottom to top"),
+    (Arrangement::LeftToRight, "Left to right"),
+    (Arrangement::Radial, "Radial"),
+    (Arrangement::Grid, "Compact grid"),
+];
 
 /// A drag on the canvas, from left-button down until it's released.
 enum Drag {
@@ -954,10 +963,15 @@ impl Editor {
         self.add_concept(center, window, cx);
     }
 
-    /// The header's "Auto-layout" button: computes a layered layout
-    /// (prerequisites above dependents, unlinked concepts in a grid to the
-    /// right) on a background thread; `apply_layout` takes it from there.
-    fn auto_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The header's "Auto-layout" menu: computes the chosen arrangement
+    /// (`layout::arrange`) on a background thread; `apply_layout` takes it
+    /// from there.
+    fn auto_layout(
+        &mut self,
+        arrangement: Arrangement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_rename(window, cx);
         let Some(open) = &mut self.open else {
             return;
@@ -969,11 +983,12 @@ impl Editor {
             node_height: NODE_H,
             ..Spacing::default()
         };
-        let task = cx.background_spawn(async move { layout::layout(count, &links, &spacing) });
+        let task = cx
+            .background_spawn(async move { layout::arrange(arrangement, count, &links, &spacing) });
         open.layout_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
-                this.apply_layout(shape, result, window, cx)
+                this.apply_layout(arrangement, shape, result, window, cx)
             })
             .ok();
         }));
@@ -985,6 +1000,7 @@ impl Editor {
     /// or links changed while the layout ran, starts over instead.
     fn apply_layout(
         &mut self,
+        arrangement: Arrangement,
         shape: Shape,
         result: Result<Vec<Pos>, LayoutError>,
         window: &mut Window,
@@ -1004,7 +1020,7 @@ impl Editor {
             }
         };
         if Shape::of(&open.graph) != shape {
-            self.auto_layout(window, cx);
+            self.auto_layout(arrangement, window, cx);
             return;
         }
         open.history.batch(&mut open.graph, |history, graph| {
@@ -1455,6 +1471,7 @@ impl Editor {
         let export_editor = editor.clone();
         let link_editor = editor.clone();
         let color_editor = editor.clone();
+        let layout_editor = editor.clone();
         let nothing_selected = open.selected.nodes.is_empty();
         // The two selected concepts, in map order, for the Link menu.
         let pair: Vec<(Uuid, String)> = if open.selected.nodes.len() == 2 {
@@ -1590,9 +1607,20 @@ impl Editor {
                             .ghost()
                             .label("Auto-layout")
                             .disabled(open.graph.nodes().is_empty() || open.layout_task.is_some())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.auto_layout(window, cx)),
-                            ),
+                            .dropdown_menu(move |menu, _, _| {
+                                ARRANGEMENTS.into_iter().fold(menu, |menu, (kind, label)| {
+                                    let editor = layout_editor.clone();
+                                    menu.item(PopupMenuItem::new(label).on_click(
+                                        move |_, window, cx| {
+                                            editor
+                                                .update(cx, |this, cx| {
+                                                    this.auto_layout(kind, window, cx)
+                                                })
+                                                .ok();
+                                        },
+                                    ))
+                                })
+                            }),
                     )
                     .child(
                         Button::new("reset-view")
