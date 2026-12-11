@@ -4,6 +4,16 @@ A desktop study app built on the Feynman technique: explain concepts from memory
 
 **Status:** early. The graph editor for building concept maps works, and so do reviews with spaced-repetition scheduling and the skill-tree rules (locking concepts, failure propagation, follow-up cards for misconceptions).
 
+## Download
+
+Ready-made builds for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon) are on the [Releases page](https://github.com/LukasAnell/nella/releases).
+Unpack the archive and run the program inside (`nella`, or `nella-app` in 0.1.0).
+They are early previews: only the Linux build has been run by the author, and the Windows and macOS builds are unsigned, so Windows SmartScreen and macOS Gatekeeper will warn.
+On Linux, the Wayland or X11, Vulkan and fontconfig libraries must be installed.
+
+Your maps are kept in a SQLite file and your settings in a JSON file.
+On Linux they are `~/.local/share/nella/nella.db` and `~/.config/nella/settings.json`; Windows and macOS use their usual app-data folders (`%APPDATA%\nella`, `~/Library/Application Support/nella`).
+
 ## Build and run
 
 Enter the Nix dev shell (`direnv allow` or `nix develop`), then:
