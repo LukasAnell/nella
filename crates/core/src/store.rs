@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
@@ -271,20 +271,34 @@ fn optional_uuid(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Uuid>> {
 /// An open nella database.
 pub struct Store {
     conn: Connection,
+    /// The database file; `None` for an in-memory database.
+    path: Option<PathBuf>,
 }
 
 impl Store {
     /// Opens (or creates) the database file and brings its schema up to date.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::init(Connection::open(path)?)
+        let path = path.as_ref();
+        Self::init(Connection::open(path)?, Some(path.to_path_buf()))
     }
 
     /// A throwaway database, for tests.
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(mut conn: Connection) -> Result<Self, StoreError> {
+    /// The database file, or `None` for an in-memory database.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// How many schema steps the database has had applied: every open brings
+    /// it up to the latest, so this is the number of steps in `MIGRATIONS`.
+    pub fn schema_step(&self) -> usize {
+        MIGRATIONS.len()
+    }
+
+    fn init(mut conn: Connection, path: Option<PathBuf>) -> Result<Self, StoreError> {
         // Off by default in SQLite, per connection; must be set outside a
         // transaction.
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -304,7 +318,7 @@ impl Store {
             tx.pragma_update(None, "user_version", latest)?;
             tx.commit()?;
         }
-        Ok(Self { conn })
+        Ok(Self { conn, path })
     }
 
     /// All maps, most recently changed first.
@@ -890,6 +904,15 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn the_store_knows_its_file_and_schema_step() {
+        let temp = TempDb::new();
+        let store = Store::open(&temp.0).unwrap();
+        assert_eq!(store.path(), Some(temp.0.as_path()));
+        assert_eq!(store.schema_step(), MIGRATIONS.len());
+        assert_eq!(Store::open_in_memory().unwrap().path(), None);
     }
 
     #[test]
