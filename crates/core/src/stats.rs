@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 use crate::model::{MapGraph, Millis};
-use crate::review::{Mark, Review, suggest_rating};
+use crate::review::{Mark, Rating, Review, suggest_rating};
 use crate::schedule::{ConceptSchedule, Status};
 use crate::skill_tree::{Standing, State};
 
@@ -450,6 +450,89 @@ pub fn rating_overrides(reviews: &[Review]) -> Overrides {
     out
 }
 
+/// The gaps between two reviews of a concept that [`true_retention`] groups
+/// together: the first and the last whole day of each group, the last one
+/// open-ended.
+const RETENTION_GAPS: [(u32, Option<u32>); 8] = [
+    (0, Some(0)),
+    (1, Some(1)),
+    (2, Some(3)),
+    (4, Some(7)),
+    (8, Some(14)),
+    (15, Some(30)),
+    (31, Some(90)),
+    (91, None),
+];
+
+/// How many reviews that came after a gap of about the same length were
+/// passed, i.e. how often the concept was still remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionBucket {
+    /// The shortest gap in this group, in whole days.
+    pub from_days: u32,
+    /// The longest gap in this group, in whole days; `None` for no limit.
+    pub to_days: Option<u32>,
+    /// Reviews that came after such a gap.
+    pub reviews: u32,
+    /// Of those, rated Hard, Good or Easy (anything but Again).
+    pub passed: u32,
+}
+
+impl RetentionBucket {
+    /// The share passed, 0 to 1; 0 if there are no reviews.
+    pub fn rate(&self) -> f32 {
+        if self.reviews == 0 {
+            0.
+        } else {
+            self.passed as f32 / self.reviews as f32
+        }
+    }
+}
+
+/// How often a concept was still remembered when it was reviewed again,
+/// by the length of the gap since its previous review ("true retention").
+///
+/// Every review except a concept's first counts once, in the group of its
+/// gap (whole days, rounded down); it is *passed* unless it was rated Again.
+/// Only the rating and the time are read, never the marks, so imported
+/// (replayed) reviews and give-ups count like any other. Groups with no
+/// review are left out, shortest gap first. The expected rate is the
+/// desired retention, but only for a review made when the schedule asked for
+/// it: one made early or late has a different chance.
+pub fn true_retention(reviews: &[Review]) -> Vec<RetentionBucket> {
+    let mut by_concept: HashMap<Uuid, Vec<&Review>> = HashMap::new();
+    for review in reviews {
+        by_concept.entry(review.node_id).or_default().push(review);
+    }
+
+    let mut buckets: Vec<RetentionBucket> = RETENTION_GAPS
+        .iter()
+        .map(|&(from_days, to_days)| RetentionBucket {
+            from_days,
+            to_days,
+            reviews: 0,
+            passed: 0,
+        })
+        .collect();
+    for own in by_concept.values_mut() {
+        own.sort_by_key(|r| (r.finished, r.id));
+        for pair in own.windows(2) {
+            let gap = ((pair[1].finished - pair[0].finished).max(0) / DAY_MILLIS) as u32;
+            if let Some(bucket) = buckets
+                .iter_mut()
+                .find(|b| gap >= b.from_days && b.to_days.is_none_or(|to| gap <= to))
+            {
+                bucket.reviews += 1;
+                if pair[1].rating != Rating::Again {
+                    bucket.passed += 1;
+                }
+            }
+        }
+    }
+    buckets.retain(|b| b.reviews > 0);
+    buckets
+}
+
 /// How much of the map rests on one concept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependents {
@@ -644,7 +727,7 @@ fn streaks(days: &[i64], today: i64) -> (u32, u32) {
 mod tests {
     use super::*;
     use crate::model::MapGraph;
-    use crate::review::{Rating, ReviewMark};
+    use crate::review::ReviewMark;
     use crate::schedule::Scheduler;
     use crate::skill_tree::standings;
 
@@ -1156,5 +1239,97 @@ mod tests {
         graph.add_requires(ids[2], ids[3]).unwrap();
         graph.add_requires(ids[0], ids[1]).unwrap();
         assert_eq!(longest_chain(&graph), [ids[0], ids[1]]);
+    }
+
+    /// The groups as `(from, to, reviews, passed)`.
+    fn gaps(buckets: &[RetentionBucket]) -> Vec<(u32, Option<u32>, u32, u32)> {
+        buckets
+            .iter()
+            .map(|b| (b.from_days, b.to_days, b.reviews, b.passed))
+            .collect()
+    }
+
+    #[test]
+    fn retention_counts_each_review_after_the_first_by_its_gap() {
+        let id = Uuid::now_v7();
+        let reviews = [
+            review(id, 0, Rating::Good),
+            review(id, DAY, Rating::Good),
+            review(id, 4 * DAY, Rating::Again),
+            review(id, 14 * DAY, Rating::Hard),
+        ];
+        assert_eq!(
+            gaps(&true_retention(&reviews)),
+            [(1, Some(1), 1, 1), (2, Some(3), 1, 0), (8, Some(14), 1, 1)]
+        );
+    }
+
+    #[test]
+    fn a_first_review_has_no_gap_and_is_not_counted() {
+        let id = Uuid::now_v7();
+        assert!(true_retention(&[]).is_empty());
+        assert!(true_retention(&[review(id, 0, Rating::Again)]).is_empty());
+    }
+
+    #[test]
+    fn retention_keeps_concepts_apart_and_ignores_the_input_order() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        // Concept a is reviewed on days 0 and 2, b on days 1 and 5; neither
+        // gap may be taken between a review of a and one of b.
+        let reviews = [
+            review(b, 5 * DAY, Rating::Good),
+            review(a, 2 * DAY, Rating::Again),
+            review(b, DAY, Rating::Good),
+            review(a, 0, Rating::Good),
+        ];
+        assert_eq!(
+            gaps(&true_retention(&reviews)),
+            [(2, Some(3), 1, 0), (4, Some(7), 1, 1)]
+        );
+    }
+
+    #[test]
+    fn a_gap_is_rounded_down_to_whole_days() {
+        let id = Uuid::now_v7();
+        let reviews = [
+            review(id, 0, Rating::Good),
+            // 23 hours is still the first group; 3 days 23 hours is 3 days.
+            review(id, 23 * HOUR, Rating::Good),
+            review(id, 23 * HOUR + 3 * DAY + 23 * HOUR, Rating::Good),
+        ];
+        assert_eq!(
+            gaps(&true_retention(&reviews)),
+            [(0, Some(0), 1, 1), (2, Some(3), 1, 1)]
+        );
+    }
+
+    #[test]
+    fn the_longest_gaps_share_one_open_group() {
+        let id = Uuid::now_v7();
+        let reviews = [
+            review(id, 0, Rating::Good),
+            review(id, 91 * DAY, Rating::Again),
+            review(id, 500 * DAY, Rating::Easy),
+        ];
+        let buckets = true_retention(&reviews);
+        assert_eq!(gaps(&buckets), [(91, None, 2, 1)]);
+        assert_eq!(buckets[0].rate(), 0.5);
+    }
+
+    #[test]
+    fn retention_reads_the_rating_only() {
+        let id = Uuid::now_v7();
+        let mut gave_up = review(id, DAY, Rating::Again);
+        gave_up.gave_up = true;
+        // A give-up is rated Again, so it counts as not remembered.
+        let reviews = [review(id, 0, Rating::Good), gave_up];
+        assert_eq!(gaps(&true_retention(&reviews)), [(1, Some(1), 1, 0)]);
+        let empty = RetentionBucket {
+            from_days: 0,
+            to_days: Some(0),
+            reviews: 0,
+            passed: 0,
+        };
+        assert_eq!(empty.rate(), 0.);
     }
 }
