@@ -255,21 +255,48 @@ struct OpenMap {
     /// links as well as the reviews, so `links` remembers the links it was
     /// worked out for and `sync_cards` redoes it when they change.
     pulled: HashMap<Uuid, Vec<Uuid>>,
-    /// The concepts and links `follow_ups` and `pulled` were worked out for.
-    /// `sync_cards` redoes them when it no longer matches the graph, so a
-    /// concept deleted or restored (undo) is picked up too.
-    shape: Shape,
+    /// `MapGraph::structure` when `follow_ups` and `pulled` were worked out.
+    /// `sync_cards` redoes them when the graph's number is another, so a
+    /// concept deleted or restored (undo) is picked up too. 0 before the
+    /// first time (no graph has that number).
+    structure: u64,
+    /// Counts the times `sync_cards` replaced `passed`.
+    passed_version: u64,
+    /// `standings`, kept until the map's structure or `passed` changes.
+    standings: RefCell<Option<KeptStandings>>,
+}
+
+/// The standings of a map with what they were worked out from.
+struct KeptStandings {
+    structure: u64,
+    passed_version: u64,
+    standings: Rc<HashMap<Uuid, Standing>>,
 }
 
 impl OpenMap {
     /// Open, locked or at risk for every concept. Empty (everything open)
     /// until `sync_cards` has read the reviews, so the map doesn't flash
-    /// locked for a frame.
-    fn standings(&self) -> HashMap<Uuid, Standing> {
+    /// locked for a frame. Worked out again only when the concepts, key
+    /// points or links or `passed` change (about 2 ms for 14,800 concepts,
+    /// which a redraw would spend every time).
+    fn standings(&self) -> Rc<HashMap<Uuid, Standing>> {
         if self.cards.is_none() {
-            return HashMap::new();
+            return Rc::default();
         }
-        skill_tree::standings_from(&self.graph, &self.passed)
+        let (structure, passed_version) = (self.graph.structure(), self.passed_version);
+        let mut kept = self.standings.borrow_mut();
+        if let Some(k) = kept.as_ref()
+            && (k.structure, k.passed_version) == (structure, passed_version)
+        {
+            return Rc::clone(&k.standings);
+        }
+        let standings = Rc::new(skill_tree::standings_from(&self.graph, &self.passed));
+        *kept = Some(KeptStandings {
+            structure,
+            passed_version,
+            standings: Rc::clone(&standings),
+        });
+        standings
     }
 
     fn new(graph: MapGraph) -> Self {
@@ -296,7 +323,9 @@ impl OpenMap {
             refresh: false,
             passed: HashSet::new(),
             pulled: HashMap::new(),
-            shape: Shape::default(),
+            structure: 0,
+            passed_version: 0,
+            standings: RefCell::new(None),
         }
     }
 

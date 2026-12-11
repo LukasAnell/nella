@@ -17,7 +17,7 @@ use nella_core::model::{Millis, now_millis};
 use nella_core::schedule::{ConceptSchedule, Status, concepts};
 use nella_core::skill_tree::{State, passed_concepts, pulled_in};
 
-use super::{Editor, OpenMap, Shape, report};
+use super::{Editor, OpenMap, report};
 
 /// The reviewable concepts of the open map with where each stands. Cards are
 /// taken from the cache; until it is filled every concept shows as new.
@@ -130,15 +130,15 @@ impl Editor {
     /// (a new `OpenMap`) or a new retention has it work everything out; a
     /// saved review redoes that concept's card only (`OpenMap::reviewed`);
     /// a saved card answer (`refresh`) or a change of concepts or links
-    /// (`OpenMap::shape`, including a concept deleted or restored) redoes
+    /// (`OpenMap::structure`, including a concept deleted or restored) redoes
     /// the rest but not the cards.
     pub(super) fn sync_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
         };
-        let shape = Shape::of(&open.graph);
+        let structure = open.graph.structure();
         let up_to_date = open.cards.is_some()
-            && open.shape == shape
+            && open.structure == structure
             && open.reviewed.is_empty()
             && !open.refresh;
         if up_to_date {
@@ -193,6 +193,7 @@ impl Editor {
                 open.reviews = Some(reviews);
                 open.cards = Some(cards);
                 open.passed = passed;
+                open.passed_version += 1;
                 open.pulled = pulled;
                 open.follow_ups = follow_ups;
             }
@@ -205,11 +206,12 @@ impl Editor {
                 open.reviews = None;
                 open.cards = Some(HashMap::new());
                 open.passed = HashSet::new();
+                open.passed_version += 1;
                 open.pulled = HashMap::new();
                 open.follow_ups = Vec::new();
             }
         }
-        open.shape = shape;
+        open.structure = structure;
         open.refresh = false;
     }
 
