@@ -6,6 +6,7 @@ mod editor;
 mod graph_view;
 mod math;
 mod theme;
+mod title_bar;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,16 +61,22 @@ const APP_ID: &str = "nella";
 struct StartupError(SharedString);
 
 impl Render for StartupError {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child("Couldn't open the database")
-            .child(self.0.clone())
+            .children(title_bar::bar(window))
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child("Couldn't open the database")
+                    .child(self.0.clone()),
+            )
     }
 }
 
@@ -84,13 +91,9 @@ fn main() {
             }
             editor::bind_keys(cx);
             let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("nella".into()),
-                    ..Default::default()
-                }),
                 icon: window_icon(),
                 app_id: Some(APP_ID.into()),
-                ..Default::default()
+                ..title_bar::window_options()
             };
             match open_store() {
                 Ok(store) => gpui_kit::open_window(options, cx, move |window, cx| {

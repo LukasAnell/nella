@@ -27,6 +27,7 @@ use nella_core::store::Store;
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
 use crate::math::MathCache;
 use crate::theme;
+use crate::title_bar;
 
 mod detail;
 mod due;
@@ -1771,11 +1772,18 @@ impl Render for Editor {
                 .into_any_element(),
         };
 
-        h_flex()
+        v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(sidebar)
-            .child(div().flex_1().h_full().overflow_hidden().child(main))
+            .children(title_bar::bar(window))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar)
+                    .child(div().flex_1().h_full().overflow_hidden().child(main)),
+            )
     }
 }
