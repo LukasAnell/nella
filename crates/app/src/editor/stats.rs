@@ -22,7 +22,7 @@ const FORECAST_DAYS: usize = 14;
 /// for every day, so a review from before a daylight-saving change can land
 /// up to an hour off (only visible near midnight).
 fn utc_offset_minutes() -> i32 {
-    jiff::Zoned::now().offset().seconds() / 60
+    jiff::ZonedDateTime::now().offset().seconds() / 60
 }
 
 /// A length of time as "under a minute", "12 min" or "3 h 5 min".
