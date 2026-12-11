@@ -13,6 +13,8 @@ use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 use nella_core::settings::{LinkEnds, LinkStyle};
 use nella_core::skill_tree::{Standing, State};
 
+use crate::overlay::{Counts, Overlay};
+
 /// Node size in graph units; the same as `layout::Spacing::default()`.
 pub const NODE_W: f32 = 140.;
 pub const NODE_H: f32 = 36.;
@@ -850,6 +852,8 @@ pub struct Scene {
     /// How requires-links are drawn.
     options: LinkOptions,
     colors: Colors,
+    /// The performance overlay, if it is switched on.
+    overlay: Option<Overlay>,
 }
 
 impl Scene {
@@ -937,7 +941,14 @@ impl Scene {
             editing: find(marks.renaming),
             options,
             colors,
+            overlay: None,
         }
+    }
+
+    /// Shows the performance overlay over the map (`None`: not shown).
+    pub fn with_overlay(mut self, overlay: Option<Overlay>) -> Self {
+        self.overlay = overlay;
+        self
     }
 
     /// A requires-link along `path` (graph space) with an arrowhead at its
@@ -970,9 +981,96 @@ impl Scene {
         batch.paint(color, window);
     }
 
+    /// Paints the map (`paint_map`), then the performance overlay if it is on.
+    /// With the overlay off nothing is timed.
+    pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some(overlay) = &self.overlay else {
+            self.paint_map(bounds, window, cx);
+            return;
+        };
+        let started = std::time::Instant::now();
+        let drawn = self.paint_map(bounds, window, cx);
+        overlay
+            .meter
+            .borrow_mut()
+            .record(started, started.elapsed());
+        self.paint_overlay(overlay, drawn, bounds, window, cx);
+    }
+
+    /// The box in the top right corner of the canvas. It is only painted, not
+    /// an element, so the pointer goes through it.
+    fn paint_overlay(
+        &self,
+        overlay: &Overlay,
+        drawn: Counts,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        const FONT_SIZE: f32 = 12.;
+        const LINE_HEIGHT: f32 = 16.;
+        const PADDING: f32 = 8.;
+        let total = Counts {
+            nodes: self.positions.len(),
+            links: self.edges.len(),
+        };
+        let font = window.text_style().font();
+        // One line each: `shape_line` doesn't accept line breaks.
+        let lines: Vec<_> = overlay
+            .lines(drawn, total, self.viewport.zoom)
+            .into_iter()
+            .map(|line| {
+                let text: SharedString = line.replace(['\r', '\n'], " ").into();
+                let runs = [TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: self.colors.text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                window
+                    .text_system()
+                    .shape_line(text, px(FONT_SIZE), &runs, None)
+            })
+            .collect();
+        let widest = lines
+            .iter()
+            .map(|line| f32::from(line.width()))
+            .fold(0., f32::max);
+        let box_size = size(
+            px(widest + 2. * PADDING),
+            px(LINE_HEIGHT * lines.len() as f32 + 2. * PADDING),
+        );
+        let right = bounds.origin.x + bounds.size.width - px(PADDING);
+        let corner = point(
+            (right - box_size.width).max(bounds.origin.x),
+            bounds.origin.y + px(PADDING),
+        );
+        window.paint_quad(quad(
+            Bounds::new(corner, box_size),
+            px(6.),
+            self.colors.background.opacity(0.9),
+            px(1.),
+            self.colors.border,
+            BorderStyle::Solid,
+        ));
+        for (i, line) in lines.iter().enumerate() {
+            let at = point(
+                corner.x + px(PADDING),
+                corner.y + px(PADDING + LINE_HEIGHT * i as f32),
+            );
+            line.paint(at, px(LINE_HEIGHT), TextAlign::Left, None, window, cx)
+                .ok();
+        }
+    }
+
     /// Paints links, then nodes on top, then the selection box, a link
     /// being dragged and the link handle. An empty map paints nothing.
-    pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    /// Returns how many concepts and links were drawn (the rest were off
+    /// screen).
+    fn paint_map(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> Counts {
+        let mut drawn = Counts::default();
         let origin = bounds.origin;
         let view = &self.viewport;
         let z = view.zoom;
@@ -1004,6 +1102,7 @@ impl Scene {
             if !path_in_view(visible, &path) {
                 continue;
             }
+            drawn.links += 1;
             let highlight = if self.selected_link == Some(k) {
                 Some((self.colors.accent, 3.))
             } else if active(a) || active(b) {
@@ -1045,6 +1144,7 @@ impl Scene {
             if !node_in_view(visible, self.positions[i]) {
                 continue;
             }
+            drawn.nodes += 1;
             let node_origin = view.to_screen(origin, self.positions[i]);
             let node_bounds = Bounds::new(node_origin, size(px(NODE_W * z), px(NODE_H * z)));
             let background = if self.hovered == Some(i) {
@@ -1267,6 +1367,7 @@ impl Scene {
                 BorderStyle::Solid,
             ));
         }
+        drawn
     }
 }
 

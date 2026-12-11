@@ -1,6 +1,6 @@
 //! The main window: a sidebar of maps and the open map.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,6 +26,7 @@ use nella_core::store::Store;
 
 use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
 use crate::math::MathCache;
+use crate::overlay::{Meter, Overlay};
 use crate::theme;
 use crate::title_bar;
 
@@ -355,6 +356,8 @@ pub struct Editor {
     scheduler: Scheduler,
     /// Drawn LaTeX formulas, kept between frames (`crate::math`).
     math: MathCache,
+    /// The performance overlay's timings, filled only while it is shown.
+    meter: Rc<RefCell<Meter>>,
 }
 
 impl Editor {
@@ -392,6 +395,7 @@ impl Editor {
             settings_path,
             scheduler,
             math: MathCache::default(),
+            meter: Rc::default(),
         };
         if editor.load_list(window, cx) {
             editor.open_recent(window, cx);
@@ -1419,6 +1423,11 @@ impl Editor {
             &marks,
             link_options(&self.settings),
             Colors::new(theme),
+        )
+        .with_overlay(
+            self.settings
+                .performance_overlay()
+                .then(|| Overlay::new(self.meter.clone(), &self.store)),
         );
         let selected = match open.selected.nodes.len() {
             0 | 1 => String::new(),

@@ -5,6 +5,7 @@
 mod editor;
 mod graph_view;
 mod math;
+mod overlay;
 mod theme;
 mod title_bar;
 
