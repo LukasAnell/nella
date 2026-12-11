@@ -809,16 +809,19 @@ impl Scene {
             return;
         }
         let at = |d: f32| (from.0 + dx * d / length, from.1 + dy * d / length);
+        // All the dashes are pieces of one path: building and painting a
+        // path of its own for each dash cost most of a frame on a map with
+        // many related links.
+        let mut dashes = PathBuilder::stroke(px(width * view.zoom));
         let mut start = 0.;
         while start < length {
             let end = (start + DASH).min(length);
-            let mut dash = PathBuilder::stroke(px(width * view.zoom));
-            dash.move_to(view.to_screen(origin, at(start)));
-            dash.line_to(view.to_screen(origin, at(end)));
-            if let Ok(path) = dash.build() {
-                window.paint_path(path, color);
-            }
+            dashes.move_to(view.to_screen(origin, at(start)));
+            dashes.line_to(view.to_screen(origin, at(end)));
             start += DASH + DASH_GAP;
+        }
+        if let Ok(path) = dashes.build() {
+            window.paint_path(path, color);
         }
     }
 
