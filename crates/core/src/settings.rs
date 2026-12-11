@@ -82,6 +82,8 @@ pub struct Settings {
     link_style: LinkStyle,
     /// Which sides requires-links may use; any until changed.
     link_ends: LinkEnds,
+    /// Shows the performance overlay on the graph; off until changed.
+    performance_overlay: bool,
 }
 
 /// The longest review timer the settings accept, in minutes.
@@ -225,6 +227,15 @@ impl Settings {
         self.link_ends = link_ends;
     }
 
+    /// Whether the performance overlay is shown. Off by default.
+    pub fn performance_overlay(&self) -> bool {
+        self.performance_overlay
+    }
+
+    pub fn set_performance_overlay(&mut self, on: bool) {
+        self.performance_overlay = on;
+    }
+
     /// Reads the settings file. A file that doesn't exist yet gives the
     /// defaults (nothing set).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
@@ -290,6 +301,7 @@ impl fmt::Debug for Settings {
             .field("theme", &self.theme())
             .field("link_style", &self.link_style())
             .field("link_ends", &self.link_ends())
+            .field("performance_overlay", &self.performance_overlay())
             .finish()
     }
 }
@@ -573,6 +585,28 @@ mod tests {
             );
             assert_eq!(Settings::load(dir.file()).unwrap(), s);
         }
+    }
+
+    #[test]
+    fn the_performance_overlay_is_off_until_set() {
+        assert!(!Settings::default().performance_overlay());
+        // A file from before this setting existed reads the same.
+        let old: Settings = serde_json::from_str(r#"{"link_ends": "sides"}"#).unwrap();
+        assert!(!old.performance_overlay());
+    }
+
+    #[test]
+    fn the_performance_overlay_is_saved_and_loaded() {
+        let dir = TempDir::new();
+        let mut s = filled();
+        s.set_performance_overlay(true);
+        s.save(dir.file()).unwrap();
+        let text = fs::read_to_string(dir.file()).unwrap();
+        assert!(text.contains(r#""performance_overlay": true"#));
+
+        let loaded = Settings::load(dir.file()).unwrap();
+        assert!(loaded.performance_overlay());
+        assert_eq!(loaded, s);
     }
 
     #[test]
