@@ -9,7 +9,7 @@ A desktop study app built on the Feynman technique: explain concepts from memory
 ## Features
 
 - **Concept map:** concepts joined by prerequisite links, with auto-layout, undo/redo and color labels.
-- **Reviews:** explain a concept from memory, reveal its key points, mark each one, and let FSRS schedule the next review.
+- **Reviews:** explain a concept from memory, reveal its key points, mark each one, and let FSRS schedule the next review. A study session goes through everything that is due in a row.
 - **Skill tree:** a concept stays locked until its prerequisites are passed, and failed reviews pull weak prerequisites back in.
 - **Stats:** streaks, a reviews-per-day calendar, a due forecast, and the key points you miss most.
 - **AI help (optional):** Gemini can write a concept's reference and key points, and suggest marks for your answer.
@@ -93,6 +93,14 @@ Press **Review** in a concept's panel, or **Due (n)** in the header to see what 
 3. **Rate** it Again, Hard, Good or Easy. nella suggests a rating from your marks, and you can change it.
 
 nella schedules the next review with FSRS and shows when each concept is due. **History** lists a concept's past reviews. The title of a reviewed concept fades on the map as your chance of recalling it falls.
+
+**Study (n)** in the header goes through everything that is due in a row, so you don't reopen the list after every review.
+`n` is how many items a session would take now.
+The order is: concepts that are due (most overdue first), prerequisites pulled in by a failed review, due follow-up cards, then up to 10 concepts you have never reviewed.
+Locked concepts are left out. After each saved review or answer the next one opens, and the queue is worked out again, so a failed review can pull a prerequisite in at once.
+**Skip** leaves the item on screen out of this session (it stays due), and **Stop session** ends it.
+Either way, what you already saved is kept.
+When the queue is empty or you stop, a dialog shows how many reviews you did, how they were rated, how many follow-up cards you answered, and how long it took.
 
 **Stats** in the header shows numbers for the open map: how many concepts are new, due, locked or at risk, your ratings and time spent, your streak, a calendar of reviews per day, and how many concepts come due over the next 14 days.
 It also lists the key points you miss most often, the concepts you mix up most often, and how often you rate a review differently from what your marks suggest.
