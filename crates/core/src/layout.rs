@@ -209,6 +209,11 @@ pub enum Arrangement {
     /// Like [`Arrangement::Radial`] but every layer is exactly one ring,
     /// however wide: easy to read, and very large for a wide layer.
     RadialSpread,
+    /// One lane (column) per group of concepts, the layers of
+    /// [`Arrangement::TopDown`] inside each lane, so concepts of a kind sit
+    /// together. The groups come from [`arrange_grouped`]; the app uses the
+    /// color labels. With no groups there is one lane.
+    ByGroup,
     /// All concepts in reading order (prerequisites first) along a spiral
     /// that starts in the middle: compact, with no gaps for layers.
     Spiral,
@@ -219,7 +224,7 @@ pub enum Arrangement {
 
 impl Arrangement {
     /// Every arrangement, in the order a menu lists them.
-    pub const ALL: [Arrangement; 9] = [
+    pub const ALL: [Arrangement; 10] = [
         Arrangement::TopDown,
         Arrangement::BottomUp,
         Arrangement::LeftToRight,
@@ -227,6 +232,7 @@ impl Arrangement {
         Arrangement::Outline,
         Arrangement::Radial,
         Arrangement::RadialSpread,
+        Arrangement::ByGroup,
         Arrangement::Spiral,
         Arrangement::Grid,
     ];
@@ -240,6 +246,19 @@ pub fn arrange(
     arrangement: Arrangement,
     node_count: usize,
     edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    arrange_grouped(arrangement, node_count, edges, &[], spacing)
+}
+
+/// Like [`arrange`], with a group number for each node (`groups[i]` for node
+/// `i`; a missing entry is group 0). Only `ByGroup` looks at them: it makes a
+/// lane for each number that is used, in increasing order.
+pub fn arrange_grouped(
+    arrangement: Arrangement,
+    node_count: usize,
+    edges: &[(usize, usize)],
+    groups: &[usize],
     spacing: &Spacing,
 ) -> Result<Vec<Pos>, LayoutError> {
     match arrangement {
@@ -267,6 +286,7 @@ pub fn arrange(
         Arrangement::Outline => outline(node_count, edges, spacing),
         Arrangement::Radial => radial(node_count, edges, spacing, false),
         Arrangement::RadialSpread => radial(node_count, edges, spacing, true),
+        Arrangement::ByGroup => lanes(node_count, edges, groups, spacing),
         Arrangement::Spiral => spiral(node_count, edges, spacing),
         Arrangement::Grid => grid(node_count, edges, spacing),
     }
@@ -549,6 +569,107 @@ fn outline(
             (k / rows) as f32 * column_width + depth[n] as f32 * indent,
             (k % rows) as f32 * row_step,
         );
+    }
+    Ok(positions)
+}
+
+/// One group's nodes in the lanes arrangement.
+struct Lane {
+    /// The lane's nodes on each layer (some layers may be empty here).
+    layers: Vec<Vec<usize>>,
+    /// The lane's nodes with no links.
+    unlinked: Vec<usize>,
+    /// How many nodes a row of a layer holds before it wraps.
+    wrap: usize,
+    /// How many columns of nodes the lane is wide.
+    columns: usize,
+    /// How many columns the grid of unlinked nodes has.
+    unlinked_columns: usize,
+}
+
+/// Lanes (see [`Arrangement::ByGroup`]). Layers are shared by all lanes, so a
+/// prerequisite is above its dependents even when they are in other lanes: a
+/// layer is as many rows high as its widest lane needs, and each lane wraps
+/// a wide layer as [`layout`] does. A lane's unlinked nodes are a grid under
+/// all the layers.
+fn lanes(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    groups: &[usize],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+    let group = |n: usize| groups.get(n).copied().unwrap_or(0);
+    let mut keys: Vec<usize> = (0..node_count).map(group).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let lane_of = |n: usize| keys.binary_search(&group(n)).unwrap_or(0);
+
+    let mut all: Vec<Lane> = keys
+        .iter()
+        .map(|_| Lane {
+            layers: vec![Vec::new(); layers.len()],
+            unlinked: Vec::new(),
+            wrap: 1,
+            columns: 0,
+            unlinked_columns: 0,
+        })
+        .collect();
+    for (d, layer) in layers.iter().enumerate() {
+        for &n in layer {
+            all[lane_of(n)].layers[d].push(n);
+        }
+    }
+    for &n in &unlinked {
+        all[lane_of(n)].unlinked.push(n);
+    }
+    for lane in &mut all {
+        let count = lane.layers.iter().map(Vec::len).sum::<usize>() + lane.unlinked.len();
+        lane.wrap = row_width(count, spacing);
+        let widest = lane
+            .layers
+            .iter()
+            .map(|l| l.len().min(lane.wrap))
+            .max()
+            .unwrap_or(0);
+        lane.unlinked_columns = lane.unlinked.len().min(widest.max(GRID_COLUMNS));
+        lane.columns = widest.max(lane.unlinked_columns);
+    }
+
+    let step_x = spacing.node_width + spacing.gap_x;
+    // Rows of one wrapped layer sit closer than two layers do, as in `layout`.
+    let row_step = spacing.node_height + spacing.gap_x;
+    let mut layer_top = Vec::with_capacity(layers.len());
+    let mut y = 0.;
+    for d in 0..layers.len() {
+        layer_top.push(y);
+        let rows = all
+            .iter()
+            .map(|lane| lane.layers[d].len().div_ceil(lane.wrap))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        y += (rows - 1) as f32 * row_step + spacing.node_height + spacing.gap_y;
+    }
+
+    let mut positions = vec![(0., 0.); node_count];
+    let mut left = 0.;
+    for lane in &all {
+        for (top, layer) in layer_top.iter().zip(&lane.layers) {
+            for (r, row) in layer.chunks(lane.wrap).enumerate() {
+                let indent = (lane.columns - row.len()) as f32 * step_x / 2.;
+                for (k, &n) in row.iter().enumerate() {
+                    positions[n] = (left + indent + k as f32 * step_x, top + r as f32 * row_step);
+                }
+            }
+        }
+        for (k, &n) in lane.unlinked.iter().enumerate() {
+            positions[n] = (
+                left + (k % lane.unlinked_columns) as f32 * step_x,
+                y + (k / lane.unlinked_columns) as f32 * row_step,
+            );
+        }
+        left += lane.columns as f32 * step_x + 2. * spacing.gap_x;
     }
     Ok(positions)
 }
@@ -1103,6 +1224,40 @@ mod tests {
         for n in (0..50).filter(|&n| !linked(n)) {
             assert!(pos[n].0 > tree_right, "unlinked node {n} at {:?}", pos[n]);
         }
+    }
+
+    #[test]
+    fn lanes_keep_each_group_in_its_own_column() {
+        let s = Spacing::default();
+        let edges = sample_dag(50, 6);
+        let groups: Vec<usize> = (0..50).map(|n| n % 3).collect();
+        let pos = arrange_grouped(Arrangement::ByGroup, 50, &edges, &groups, &s).unwrap();
+        assert_no_overlap(&pos, &s);
+        // Layers are shared, so a prerequisite is above its dependents even
+        // in another lane.
+        for &(a, b) in &edges {
+            assert!(pos[a].1 < pos[b].1, "{a} should be above {b}");
+        }
+        let of_group = &groups;
+        let members = |g: usize| (0..50).filter(move |&n| of_group[n] == g);
+        let right = |g: usize| {
+            members(g)
+                .map(|n| pos[n].0 + s.node_width)
+                .fold(f32::MIN, f32::max)
+        };
+        let left = |g: usize| members(g).map(|n| pos[n].0).fold(f32::MAX, f32::min);
+        assert!(right(0) < left(1) && right(1) < left(2));
+    }
+
+    #[test]
+    fn lanes_follow_the_order_of_the_group_numbers_not_their_size() {
+        let s = Spacing::default();
+        // Groups 9, 5, 9: the lane of 5 comes first.
+        let pos = arrange_grouped(Arrangement::ByGroup, 3, &[], &[9, 5, 9], &s).unwrap();
+        assert!(pos[1].0 + s.node_width < pos[0].0.min(pos[2].0));
+        // No groups at all is one lane.
+        let one = arrange_grouped(Arrangement::ByGroup, 3, &[], &[], &s).unwrap();
+        assert!(one.iter().all(|p| p.0 < 2. * (s.node_width + s.gap_x)));
     }
 
     #[test]

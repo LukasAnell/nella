@@ -61,7 +61,7 @@ fn link_options(settings: &Settings) -> graph_view::LinkOptions {
 const NEW_CONCEPT: &str = "New concept";
 
 /// The Auto-layout menu: each arrangement with its label.
-const ARRANGEMENTS: [(Arrangement, &str); 9] = [
+const ARRANGEMENTS: [(Arrangement, &str); 10] = [
     (Arrangement::TopDown, "Top to bottom"),
     (Arrangement::BottomUp, "Bottom to top"),
     (Arrangement::LeftToRight, "Left to right"),
@@ -69,6 +69,7 @@ const ARRANGEMENTS: [(Arrangement, &str); 9] = [
     (Arrangement::Outline, "Outline"),
     (Arrangement::Radial, "Radial (compact)"),
     (Arrangement::RadialSpread, "Radial (spread out)"),
+    (Arrangement::ByGroup, "By color label"),
     (Arrangement::Spiral, "Spiral"),
     (Arrangement::Grid, "Compact grid"),
 ];
@@ -987,8 +988,17 @@ impl Editor {
             node_height: NODE_H,
             ..Spacing::default()
         };
-        let task = cx
-            .background_spawn(async move { layout::arrange(arrangement, count, &links, &spacing) });
+        // One lane per color label, in the order of the Color menu, with the
+        // concepts that have none last.
+        let groups: Vec<usize> = open
+            .graph
+            .nodes()
+            .iter()
+            .map(|n| n.color.map_or(Tint::ALL.len(), |tint| tint as usize))
+            .collect();
+        let task = cx.background_spawn(async move {
+            layout::arrange_grouped(arrangement, count, &links, &groups, &spacing)
+        });
         open.layout_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
