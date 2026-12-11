@@ -43,6 +43,9 @@ use rusqlite::{Connection, OpenFlags, params};
 
 const DAY_MILLIS: f64 = 86_400_000.0;
 
+/// One review: the concept's ID, when it finished and its rating (1 to 4).
+type Row = (Vec<u8>, i64, u32);
+
 const USAGE: &str =
     "usage: fit_parameters <path to nella.db> <map name> [--no-short-term] [--no-cv]";
 
@@ -88,7 +91,7 @@ fn parse_args() -> Result<Args, String> {
 /// Every review of the map named `name` as `(concept, finished, rating)`,
 /// each concept's reviews oldest first. Empty if there is no such map or it
 /// has no reviews.
-fn read_reviews(conn: &Connection, name: &str) -> Result<Vec<(Vec<u8>, i64, u32)>, Box<dyn Error>> {
+fn read_reviews(conn: &Connection, name: &str) -> Result<Vec<Row>, Box<dyn Error>> {
     let mut stmt = conn.prepare(
         "SELECT r.node_id, r.finished, r.rating
          FROM reviews r JOIN maps m ON m.id = r.map_id
@@ -120,7 +123,7 @@ fn list_maps(conn: &Connection) -> Result<Vec<(String, i64)>, Box<dyn Error>> {
 /// that one, each with the days since the one before (0 for the first). Items
 /// go in the order the reviews happened, which the optimiser and the
 /// time-ordered split expect.
-fn build(rows: &[(Vec<u8>, i64, u32)]) -> Dataset {
+fn build(rows: &[Row]) -> Dataset {
     let mut by_concept: BTreeMap<&[u8], Vec<(i64, u32)>> = BTreeMap::new();
     for (node, finished, rating) in rows {
         by_concept
