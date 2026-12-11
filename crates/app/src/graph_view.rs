@@ -108,6 +108,62 @@ impl Viewport {
     }
 }
 
+/// A rectangle in graph space: its top-left and bottom-right corners.
+type Rect = (Pos, Pos);
+
+/// Extra room, in graph units, around what counts as on screen, so a border
+/// or a corner cut at the edge of the canvas is still painted.
+const CULL_MARGIN: f32 = 8.;
+
+impl Viewport {
+    /// The part of the graph a canvas of `size` pixels shows.
+    pub fn visible(self, (width, height): (f32, f32)) -> Rect {
+        (
+            (-self.pan.0 / self.zoom, -self.pan.1 / self.zoom),
+            (
+                (width - self.pan.0) / self.zoom,
+                (height - self.pan.1) / self.zoom,
+            ),
+        )
+    }
+}
+
+fn overlaps((a_min, a_max): Rect, (b_min, b_max): Rect) -> bool {
+    a_min.0 <= b_max.0 && b_min.0 <= a_max.0 && a_min.1 <= b_max.1 && b_min.1 <= a_max.1
+}
+
+/// Whether the concept with top-left corner `at` touches `view`; painting
+/// skips it if not.
+fn node_in_view(view: Rect, at: Pos) -> bool {
+    let margin = CULL_MARGIN;
+    overlaps(
+        view,
+        (
+            (at.0 - margin, at.1 - margin),
+            (at.0 + NODE_W + margin, at.1 + NODE_H + margin),
+        ),
+    )
+}
+
+/// Whether a link between the concepts with top-left corners `from` and `to`
+/// may touch `view`; painting skips it if not. A link never leaves the box
+/// round its two concepts by more than the reach of a curve (0.4 of the
+/// distance between its ends, see `curve`), a boxy loop (`LOOP`) and the
+/// arrowhead, so that box is enough.
+fn link_in_view(view: Rect, from: Pos, to: Pos) -> bool {
+    let margin = 0.4 * (distance2(from, to).sqrt() + NODE_W) + LOOP + ARROW + CULL_MARGIN;
+    overlaps(
+        view,
+        (
+            (from.0.min(to.0) - margin, from.1.min(to.1) - margin),
+            (
+                from.0.max(to.0) + NODE_W + margin,
+                from.1.max(to.1) + NODE_H + margin,
+            ),
+        ),
+    )
+}
+
 /// Topmost node under a graph-space point, in paint order: selected nodes
 /// paint over the others, and later nodes over earlier ones.
 pub fn hit_test(graph: &MapGraph, selected: &HashSet<Uuid>, (x, y): Pos) -> Option<Uuid> {
@@ -773,10 +829,17 @@ impl Scene {
         let view = &self.viewport;
         let z = view.zoom;
         let active = |n: usize| self.hovered == Some(n) || self.selected[n];
+        // Only what touches the canvas is painted: on a map of a thousand
+        // concepts, most of it is off screen once zoomed in.
+        let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let visible = view.visible(size);
 
         for (k, &(a, b, kind)) in self.edges.iter().enumerate() {
             let (ax, ay) = self.positions[a];
             let (bx, by) = self.positions[b];
+            if !link_in_view(visible, (ax, ay), (bx, by)) {
+                continue;
+            }
             let (color, width) = if self.selected_link == Some(k) {
                 (self.colors.accent, 3.)
             } else if active(a) || active(b) {
@@ -802,6 +865,9 @@ impl Scene {
         let unselected = (0..count).filter(|&i| !self.selected[i]);
         let selected = (0..count).filter(|&i| self.selected[i]);
         for i in unselected.chain(selected) {
+            if !node_in_view(visible, self.positions[i]) {
+                continue;
+            }
             let node_origin = view.to_screen(origin, self.positions[i]);
             let node_bounds = Bounds::new(node_origin, size(px(NODE_W * z), px(NODE_H * z)));
             let background = if self.hovered == Some(i) {
@@ -1029,8 +1095,8 @@ mod tests {
     // `gpui_kit::*`), which then takes the place of `#[test]`.
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
-        NODE_W, Pos, Side, anchors, fade, handle_at, link_gesture, link_path, split_arrow,
-        tint_color,
+        NODE_W, Pos, Side, Viewport, anchors, fade, handle_at, link_gesture, link_in_view,
+        link_path, node_in_view, split_arrow, tint_color,
     };
     use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
@@ -1281,5 +1347,73 @@ mod tests {
         assert_eq!(link_gesture(false, true), None);
         assert_eq!(link_gesture(true, false), Some(EdgeKind::Requires));
         assert_eq!(link_gesture(true, true), Some(EdgeKind::Related));
+    }
+
+    #[test]
+    fn the_visible_part_follows_the_pan_and_the_zoom() {
+        let view = Viewport {
+            pan: (40., 20.),
+            zoom: 2.,
+        };
+        // A canvas of 400 x 200 pixels shows graph x from -20 to 180, y from
+        // -10 to 90.
+        assert_eq!(view.visible((400., 200.)), ((-20., -10.), (180., 90.)));
+    }
+
+    #[test]
+    fn a_concept_is_painted_only_if_it_touches_the_view() {
+        let view = ((0., 0.), (500., 300.));
+        assert!(node_in_view(view, (10., 10.)));
+        // Cut by the right edge, and by the top-left corner.
+        assert!(node_in_view(view, (450., 100.)));
+        assert!(node_in_view(view, (-NODE_W + 1., -NODE_H + 1.)));
+        assert!(!node_in_view(view, (600., 100.)));
+        assert!(!node_in_view(view, (100., -200.)));
+        assert!(!node_in_view(view, (100., 400.)));
+        assert!(!node_in_view(view, (-300., 100.)));
+    }
+
+    #[test]
+    fn a_link_across_the_view_is_painted_though_both_ends_are_off_screen() {
+        let view = ((0., 0.), (500., 300.));
+        assert!(link_in_view(view, (-600., 100.), (1100., 120.)));
+        assert!(!link_in_view(view, (-600., 900.), (1100., 920.)));
+        assert!(!link_in_view(view, (800., 0.), (900., 100.)));
+    }
+
+    #[test]
+    fn a_link_in_view_is_never_culled_whatever_its_shape() {
+        // Wherever a link's path puts a point, a view that holds just that
+        // point must keep the link.
+        let ends = [
+            LinkEnds::Anywhere,
+            LinkEnds::TopBottom,
+            LinkEnds::Sides,
+            LinkEnds::BottomToTop,
+        ];
+        let styles = [LinkStyle::Straight, LinkStyle::Curved, LinkStyle::Boxy];
+        let offsets = [
+            (0., 0.),
+            (0., 100.),
+            (300., 0.),
+            (-300., 20.),
+            (50., -400.),
+            (-900., -600.),
+            (700., 500.),
+            (10., 10.),
+        ];
+        for ends in ends {
+            for style in styles {
+                for to in offsets {
+                    let options = LinkOptions { style, ends };
+                    for point in link_path(options, (0., 0.), to) {
+                        assert!(
+                            link_in_view((point, point), (0., 0.), to),
+                            "{style:?} {ends:?} to {to:?}, point {point:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
