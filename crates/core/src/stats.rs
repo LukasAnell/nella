@@ -137,6 +137,91 @@ pub fn daily_counts(reviews: &[Review], utc_offset_minutes: i32) -> Vec<(i64, u3
     counts.into_iter().collect()
 }
 
+/// The weekday of a day number from [`day_of`]: 0 for Monday up to 6 for
+/// Sunday. Day 0, 1970-01-01, was a Thursday.
+pub fn weekday(day: i64) -> usize {
+    (day + 3).rem_euclid(7) as usize
+}
+
+/// The calendar date `(year, month, day)` of a day number from [`day_of`].
+/// The month is 1 to 12. Proleptic Gregorian, like the rest of the world's
+/// software; no time-zone or date library is needed for this.
+pub fn civil_date(day: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's "civil from days", with days counted from 0000-03-01.
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let date = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
+    let month = (if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    }) as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, date)
+}
+
+/// A calendar of review counts, one column per week, for a heatmap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Calendar {
+    /// The day number of the Monday that starts the first column.
+    pub first_day: i64,
+    /// Oldest week first, the last one containing today. Each column is
+    /// Monday to Sunday: the number of reviews that day, or `None` for a day
+    /// after today.
+    pub weeks: Vec<[Option<u32>; 7]>,
+}
+
+impl Calendar {
+    /// The day number of the cell in column `week`, row `weekday`.
+    pub fn day_at(&self, week: usize, weekday: usize) -> i64 {
+        self.first_day + 7 * week as i64 + weekday as i64
+    }
+
+    /// The day with the most reviews and its count; the earliest if several
+    /// tie. `None` if no day has a review.
+    pub fn busiest(&self) -> Option<(i64, u32)> {
+        let mut best: Option<(i64, u32)> = None;
+        for (week, column) in self.weeks.iter().enumerate() {
+            for (weekday, count) in column.iter().enumerate() {
+                let count = count.unwrap_or(0);
+                if count > best.map_or(0, |(_, most)| most) {
+                    best = Some((self.day_at(week, weekday), count));
+                }
+            }
+        }
+        best
+    }
+}
+
+/// The [`Calendar`] of the last `weeks` weeks, up to and including the week
+/// of `today` (a day number from [`day_of`]), from [`daily_counts`]. Counts
+/// outside those weeks are left out.
+pub fn calendar(daily: &[(i64, u32)], today: i64, weeks: usize) -> Calendar {
+    let counts: HashMap<i64, u32> = daily.iter().copied().collect();
+    let this_monday = today - weekday(today) as i64;
+    let first_day = this_monday - 7 * weeks.saturating_sub(1) as i64;
+    let mut out = Calendar {
+        first_day,
+        weeks: Vec::with_capacity(weeks),
+    };
+    for week in 0..weeks {
+        let mut column = [None; 7];
+        for (row, cell) in column.iter_mut().enumerate() {
+            let day = out.day_at(week, row);
+            if day <= today {
+                *cell = Some(counts.get(&day).copied().unwrap_or(0));
+            }
+        }
+        out.weeks.push(column);
+    }
+    out
+}
+
 /// How many concepts come due, from now on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forecast {
@@ -463,6 +548,66 @@ mod tests {
         // Two hours east, all three fall on day 4.
         assert_eq!(daily_counts(&reviews, 120), [(4, 3)]);
         assert!(daily_counts(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn day_numbers_turn_into_weekdays_and_dates() {
+        // 1970-01-01 was a Thursday, 2000-01-01 a Saturday, 2026-12-11 a
+        // Friday; 0 is Monday and 6 Sunday.
+        assert_eq!((weekday(0), weekday(10_957), weekday(20_798)), (3, 5, 4));
+        assert_eq!(weekday(-1), 2);
+
+        assert_eq!(civil_date(0), (1970, 1, 1));
+        assert_eq!(civil_date(-1), (1969, 12, 31));
+        assert_eq!(civil_date(10_957), (2000, 1, 1));
+        assert_eq!(civil_date(19_782), (2024, 2, 29));
+        assert_eq!(civil_date(19_783), (2024, 3, 1));
+        assert_eq!(civil_date(20_798), (2026, 12, 11));
+    }
+
+    #[test]
+    fn a_calendar_has_a_column_per_week_and_no_future_days() {
+        // 20798 is a Friday, so the last column's Saturday and Sunday are
+        // still to come, and its Monday is 20794.
+        let daily = [(20_798, 3), (20_790, 1), (20_000, 9)];
+        let calendar = calendar(&daily, 20_798, 2);
+
+        assert_eq!(calendar.first_day, 20_787);
+        assert_eq!(calendar.weeks.len(), 2);
+        assert_eq!(calendar.day_at(1, 4), 20_798);
+        // The first week is all past: Thursday 20790 had one review.
+        assert_eq!(
+            calendar.weeks[0],
+            [
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(0)
+            ]
+        );
+        assert_eq!(
+            calendar.weeks[1],
+            [Some(0), Some(0), Some(0), Some(0), Some(3), None, None]
+        );
+        // The count from long before the window is ignored.
+        assert_eq!(calendar.busiest(), Some((20_798, 3)));
+    }
+
+    #[test]
+    fn a_calendar_without_reviews_has_no_busiest_day() {
+        let empty = calendar(&[], 20_798, 3);
+        assert_eq!(empty.weeks.len(), 3);
+        assert_eq!(empty.busiest(), None);
+        assert!(calendar(&[], 20_798, 0).weeks.is_empty());
+    }
+
+    #[test]
+    fn the_busiest_day_is_the_earliest_of_a_tie() {
+        let calendar = calendar(&[(20_790, 4), (20_798, 4)], 20_798, 2);
+        assert_eq!(calendar.busiest(), Some((20_790, 4)));
     }
 
     #[test]
