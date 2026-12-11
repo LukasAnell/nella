@@ -102,7 +102,7 @@ A link from a prerequisite to a concept means the concept requires it.
 A concept is **locked** until each of its prerequisites has been passed, which means its newest review was not rated Again.
 A locked concept is drawn with a dashed border and grey title, and the panel says what to pass first.
 Pressing **Review** on it asks first; **Review anyway** goes on, so the lock is a warning and never stops you.
-A concept you passed earlier, whose prerequisite is not passed now, gets a warning-coloured border and an "At risk" note in the panel.
+A concept you passed earlier, whose prerequisite is not passed now, gets a warning-colored border and an "At risk" note in the panel.
 A prerequisite without key points never locks anything.
 When a review has a ✗ or ⚠ mark, nella pulls in the one prerequisite you are least likely to recall, if it was not reviewed in the last few hours.
 It counts in **Due (n)** and is listed under "Pulled in by a failed review" until you review it.

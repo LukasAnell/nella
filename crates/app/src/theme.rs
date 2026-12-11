@@ -1,4 +1,4 @@
-//! Colour themes: Light and Dark (our own softer ones, `Soft Light` and
+//! Color themes: Light and Dark (our own softer ones, `Soft Light` and
 //! `Soft Dark` in `soft.json`), Follow the system (those two, switching with
 //! the desktop), and the two palettes Night Market and Tsukimi. All are JSON
 //! theme files in `crates/app/themes/` (gpui-component's `ThemeSet` format),

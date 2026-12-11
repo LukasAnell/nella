@@ -19,7 +19,7 @@ pub const NODE_H: f32 = 36.;
 /// Space between a title and the node's sides, in graph units; longer
 /// titles are cut off with "…".
 const TITLE_PADDING: f32 = 8.;
-/// How much of its colour a title keeps at the lowest recall (1 = not
+/// How much of its color a title keeps at the lowest recall (1 = not
 /// faded). Only the title fades: a node's fill is just 1.15 to 1.3 times
 /// lighter than the canvas, so fading it would show nothing, and a title
 /// below about 0.55 drops under 3 : 1 against the node in Soft Light.
@@ -538,8 +538,8 @@ pub fn tint_color(tint: Tint, dark: bool) -> Hsla {
     hsla(hue / 360., 0.65, if dark { 0.62 } else { 0.42 }, 1.)
 }
 
-/// How much of the text colour a concept's outline takes on, mixed into the
-/// canvas colour. The themes' own `border` is a faint 1.3 to 1.6 : 1 against
+/// How much of the text color a concept's outline takes on, mixed into the
+/// canvas color. The themes' own `border` is a faint 1.3 to 1.6 : 1 against
 /// the canvas (Soft Light the faintest), too weak to read a concept's shape;
 /// at this share the outline is 3 : 1 or better in every theme we ship (the
 /// WCAG minimum for the edge of an interface part).
@@ -815,7 +815,7 @@ impl Scene {
                 .and_then(|link| link.target)
                 .filter(|&(target, _)| target == i);
             // A locked concept has a dashed border and muted text, an at-risk
-            // one a warning-coloured border; selecting or linking wins.
+            // one a warning-colored border; selecting or linking wins.
             let state = self.states[i];
             let (border_width, border_color) = match link_target {
                 Some((_, true)) => (2., self.colors.accent),
@@ -989,7 +989,7 @@ impl Scene {
         }
 
         // The handles to drag links from; while linking, only the one the
-        // drag started from. The one under a concept (accent colour) makes a
+        // drag started from. The one under a concept (accent color) makes a
         // requires-link, the muted one on a side a related link.
         let handles: Vec<(usize, EdgeKind)> = match &self.link {
             Some(link) => vec![(link.from, link.kind)],

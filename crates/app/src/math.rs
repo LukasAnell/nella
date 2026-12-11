@@ -4,7 +4,7 @@
 //! (`examples/spike3.rs` is where this was tried out; docs/research.md).
 //!
 //! Pipeline: parse → layout → display list → PNG (CPU, `tiny-skia`) → BGRA
-//! `RenderImage`. A formula is drawn in the text's colour on a transparent
+//! `RenderImage`. A formula is drawn in the text's color on a transparent
 //! background, and its baseline comes from the layout box. A formula that
 //! doesn't parse is shown as its source text. A literal dollar sign is
 //! written `\$`.
@@ -43,7 +43,7 @@ struct Formula {
     baseline: f32,
 }
 
-/// Cache key: latex, display style, font size, scale factor, colour (RGBA).
+/// Cache key: latex, display style, font size, scale factor, color (RGBA).
 type Key = (String, bool, u32, u32, u32);
 
 /// Formulas by key. `None` = rendering failed (shown as raw text). Kept by
@@ -109,7 +109,7 @@ fn rasterize(latex: &str, display: bool, font_size: f32, dpr: f32, color: Rgba) 
         &RenderOptions {
             font_size,
             padding: PAD,
-            // Alpha 0: only the glyphs are painted, in the colour set above.
+            // Alpha 0: only the glyphs are painted, in the color set above.
             background_color: Color::new(0.0, 0.0, 0.0, 0.0),
             device_pixel_ratio: dpr,
             ..RenderOptions::default()

@@ -4,7 +4,7 @@
 //! `$$…$$` are claimed by two `MarkdownPlugin`s that draw each formula as an image.
 //!
 //! Pipeline: parse → layout → display list → PNG (CPU, `tiny-skia`) → BGRA
-//! `RenderImage`. The formula is drawn in the theme's text colour on a transparent
+//! `RenderImage`. The formula is drawn in the theme's text color on a transparent
 //! background. The baseline comes from the layout box (`DisplayList::height`).
 //!
 //! Run: `cargo run -p nella-app --example spike3`. Each formula that is not yet cached
@@ -63,7 +63,7 @@ struct Formula {
     baseline: f32,
 }
 
-/// Cache key: latex, display style, font size, scale factor, colour (RGBA bytes).
+/// Cache key: latex, display style, font size, scale factor, color (RGBA bytes).
 type Key = (String, bool, u32, u32, u32);
 
 /// Formulas by key. `None` = rendering failed (shown as raw text). Lives in `Spike`,
@@ -133,7 +133,7 @@ fn rasterize(latex: &str, display: bool, font_size: f32, dpr: f32, color: Rgba) 
         &RenderOptions {
             font_size,
             padding: PAD,
-            // Alpha 0: only the glyphs are painted, in the colour set above.
+            // Alpha 0: only the glyphs are painted, in the color set above.
             background_color: Color::new(0.0, 0.0, 0.0, 0.0),
             device_pixel_ratio: dpr,
             ..RenderOptions::default()

@@ -1,5 +1,5 @@
 //! The user's settings: the AI provider's API key and model name, review
-//! options, the colours and how links are drawn. Kept in a
+//! options, the colors and how links are drawn. Kept in a
 //! small JSON file of their own (not in the database, so a copy or a future
 //! sync of the database never carries the key). The file is created readable
 //! by its owner only. No GPUI here: the app decides where the file lives.
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::schedule::DESIRED_RETENTION;
 
-/// How the app is coloured. The colours themselves are the app's business;
+/// How the app is colored. The colors themselves are the app's business;
 /// the settings only remember which one was chosen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,7 +76,7 @@ pub struct Settings {
     /// The chance of remembering a concept (in percent) that reviews are
     /// scheduled for; 0 means the default, `DESIRED_RETENTION`.
     retention_percent: u32,
-    /// The colours; Night Market until changed.
+    /// The colors; Night Market until changed.
     theme: ThemeChoice,
     /// How requires-links are drawn; straight until changed.
     link_style: LinkStyle,
