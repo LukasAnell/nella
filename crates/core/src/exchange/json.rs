@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
         let text = r#"{"format": "nella-map", "version": 9, "something": "new"}"#;
-        assert!(matches!(import(text), Err(ImportError::NewerVersion(8))));
+        assert!(matches!(import(text), Err(ImportError::NewerVersion(9))));
     }
 
     #[test]

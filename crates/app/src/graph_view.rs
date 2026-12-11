@@ -9,7 +9,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 /// A point in graph space (unzoomed, unpanned), as stored on nodes.
 pub use nella_core::layout::Pos;
-use nella_core::model::{EdgeKind, MapGraph, Node};
+use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 use nella_core::settings::{LinkEnds, LinkStyle};
 use nella_core::skill_tree::{Standing, State};
 
@@ -517,6 +517,25 @@ pub struct Colors {
     danger: Hsla,
     warning: Hsla,
     background: Hsla,
+    /// The canvas is dark: colour labels use their lighter shades.
+    dark: bool,
+}
+
+/// The colour of a concept's label band: a mid-saturation hue, lighter on a
+/// dark canvas and darker on a light one so it stands out from the canvas
+/// and from the concept's own fill. Chosen by eye, not measured.
+pub fn tint_color(tint: Tint, dark: bool) -> Hsla {
+    let hue = match tint {
+        Tint::Red => 0.,
+        Tint::Orange => 28.,
+        Tint::Yellow => 48.,
+        Tint::Green => 130.,
+        Tint::Teal => 175.,
+        Tint::Blue => 215.,
+        Tint::Purple => 270.,
+        Tint::Pink => 330.,
+    };
+    hsla(hue / 360., 0.65, if dark { 0.62 } else { 0.42 }, 1.)
 }
 
 /// How much of the text colour a concept's outline takes on, mixed into the
@@ -540,6 +559,7 @@ impl Colors {
             danger: theme.danger,
             warning: theme.warning,
             background: theme.background,
+            dark: theme.background.l < 0.5,
         }
     }
 }
@@ -568,6 +588,8 @@ pub struct Scene {
     states: Vec<State>,
     /// Per node, in `positions` order: has a follow-up card to clear.
     shaky: Vec<bool>,
+    /// Per node, in `positions` order: its colour label.
+    tints: Vec<Option<Tint>>,
     /// Per node, in `positions` order: how strongly the title is drawn
     /// (1 = fully), from the recall estimate.
     fade: Vec<f32>,
@@ -659,6 +681,7 @@ impl Scene {
                 .iter()
                 .filter_map(|&id| find(Some(id)))
                 .collect(),
+            tints: graph.nodes().iter().map(|n| n.color).collect(),
             handle_sides: graph
                 .nodes()
                 .iter()
@@ -825,6 +848,26 @@ impl Scene {
                 border_style,
             ));
 
+            // A colour label is a band inside the left edge, clear of the
+            // outline (which carries the selected, locked and at-risk states).
+            if let Some(tint) = self.tints[i] {
+                // 4 units in from the edge and 6 down, so it clears the
+                // 8-unit title padding and the rounded corners.
+                let width = 4. * z;
+                let color = tint_color(tint, self.colors.dark);
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(node_origin.x + px(4. * z), node_origin.y + px(6. * z)),
+                        size(px(width), px((NODE_H - 12.) * z)),
+                    ),
+                    px(width / 2.),
+                    color,
+                    px(0.),
+                    color,
+                    BorderStyle::Solid,
+                ));
+            }
+
             // A shaky concept has a dot in its top right corner.
             if self.shaky[i] {
                 let (dot, inset) = (7. * z, 7. * z);
@@ -987,11 +1030,24 @@ mod tests {
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
         NODE_W, Pos, Side, anchors, fade, handle_at, link_gesture, link_path, split_arrow,
+        tint_color,
     };
-    use nella_core::model::{EdgeKind, MapGraph, Node};
+    use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn every_colour_label_has_its_own_shade_in_light_and_dark() {
+        for dark in [false, true] {
+            let shades: Vec<_> = Tint::ALL.iter().map(|&t| tint_color(t, dark)).collect();
+            for (i, a) in shades.iter().enumerate() {
+                for b in &shades[i + 1..] {
+                    assert!((a.h - b.h).abs() > 0.02, "two colours share a hue");
+                }
+            }
+        }
     }
 
     fn concept_at_origin() -> Node {

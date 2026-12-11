@@ -18,7 +18,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
 use nella_core::layout::{self, LayoutError, Spacing};
-use nella_core::model::{EdgeKind, Map, MapGraph, now_millis};
+use nella_core::model::{EdgeKind, Map, MapGraph, Tint, now_millis};
 use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
 use nella_core::skill_tree::{self, Standing};
@@ -1309,6 +1309,25 @@ impl Editor {
         cx.notify();
     }
 
+    /// The header's Colour menu: sets (or with `None` clears) the colour
+    /// label of every selected concept, as one undo step.
+    fn set_colour(&mut self, tint: Option<Tint>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let ids: Vec<Uuid> = open.selected.nodes.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        open.history.batch(&mut open.graph, |history, graph| {
+            for &id in &ids {
+                history.set_color(graph, id, tint);
+            }
+        });
+        self.save_open(window, cx);
+        cx.notify();
+    }
+
     fn reset_view(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
             open.viewport = Viewport::default();
@@ -1417,6 +1436,8 @@ impl Editor {
         let menu_editor = editor.clone();
         let export_editor = editor.clone();
         let link_editor = editor.clone();
+        let colour_editor = editor.clone();
+        let nothing_selected = open.selected.nodes.is_empty();
         // The two selected concepts, in map order, for the Link menu.
         let pair: Vec<(Uuid, String)> = if open.selected.nodes.len() == 2 {
             open.graph
@@ -1503,6 +1524,39 @@ impl Editor {
                                     a,
                                     b,
                                 ))
+                            }),
+                    )
+                    .child(
+                        Button::new("colour")
+                            .ghost()
+                            .label("Colour")
+                            .disabled(nothing_selected)
+                            .dropdown_menu(move |menu, _, _| {
+                                let item = |tint: Option<Tint>| {
+                                    let label = match tint {
+                                        Some(t) => {
+                                            let name = t.name();
+                                            let mut chars = name.chars();
+                                            chars
+                                                .next()
+                                                .map(|c| c.to_uppercase().chain(chars).collect())
+                                                .unwrap_or_default()
+                                        }
+                                        None => "No colour".to_string(),
+                                    };
+                                    let editor = colour_editor.clone();
+                                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                        editor
+                                            .update(cx, |this, cx| {
+                                                this.set_colour(tint, window, cx)
+                                            })
+                                            .ok();
+                                    })
+                                };
+                                Tint::ALL
+                                    .into_iter()
+                                    .fold(menu, |menu, t| menu.item(item(Some(t))))
+                                    .item(item(None))
                             }),
                     )
                     .child(
