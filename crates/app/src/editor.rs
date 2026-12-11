@@ -25,7 +25,9 @@ use nella_core::settings::Settings;
 use nella_core::skill_tree::{self, Standing};
 use nella_core::store::Store;
 
-use crate::graph_view::{self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, Viewport};
+use crate::graph_view::{
+    self, Colors, LinkPreview, Marks, NODE_H, NODE_W, Pos, Scene, SceneCache, Viewport,
+};
 use crate::math::MathCache;
 use crate::overlay::{Meter, Overlay};
 use crate::theme;
@@ -264,6 +266,8 @@ struct OpenMap {
     passed_version: u64,
     /// `standings`, kept until the map's structure or `passed` changes.
     standings: RefCell<Option<KeptStandings>>,
+    /// What `Scene::new` keeps from one redraw to the next.
+    scene_cache: RefCell<SceneCache>,
 }
 
 /// The standings of a map with what they were worked out from.
@@ -326,6 +330,7 @@ impl OpenMap {
             structure: 0,
             passed_version: 0,
             standings: RefCell::new(None),
+            scene_cache: RefCell::default(),
         }
     }
 
@@ -1468,7 +1473,7 @@ impl Editor {
             .map(|(&id, card)| (id, self.scheduler.recall(card, now)))
             .collect();
         let marks = Marks {
-            standings: &standings,
+            standings,
             shaky: &shaky,
             recall: &recall,
             hovered: open.hovered,
@@ -1504,6 +1509,7 @@ impl Editor {
         };
         let scene = Scene::new(
             &open.graph,
+            &mut open.scene_cache.borrow_mut(),
             open.viewport,
             &marks,
             link_options(&self.settings),

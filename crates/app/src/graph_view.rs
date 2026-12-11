@@ -3,6 +3,7 @@
 //! editor, which owns the map.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
@@ -617,7 +618,7 @@ pub struct LinkPreview {
 /// What the canvas highlights on top of the map.
 pub struct Marks<'a> {
     /// Skill-tree standing per concept; one missing here counts as open.
-    pub standings: &'a HashMap<Uuid, Standing>,
+    pub standings: Rc<HashMap<Uuid, Standing>>,
     /// Concepts with a follow-up card still to clear: drawn with a dot in
     /// the corner. Says nothing about the lock.
     pub shaky: &'a HashSet<Uuid>,
@@ -819,24 +820,25 @@ struct ScenePreview {
     target: Option<(usize, bool)>,
 }
 
-/// Everything painting needs, copied out of the open map each frame (the
-/// paint closure must own its data).
+/// Everything painting needs, taken from the open map each frame (the paint
+/// closure must own its data). The lists that only change when the map is
+/// edited are shared with [`SceneCache`], not copied.
 pub struct Scene {
-    titles: Vec<SharedString>,
-    positions: Vec<Pos>,
+    titles: Rc<Vec<SharedString>>,
+    positions: Rc<Vec<Pos>>,
     /// `(prerequisite, dependent)` as indices into `positions`; for a related
     /// link, its two ends.
-    edges: Vec<(usize, usize, EdgeKind)>,
+    edges: Rc<Vec<(usize, usize, EdgeKind)>>,
     viewport: Viewport,
     hovered: Option<usize>,
     /// Per node, in `positions` order.
     selected: Vec<bool>,
     /// Per node, in `positions` order.
-    states: Vec<State>,
+    states: Rc<Vec<State>>,
     /// Per node, in `positions` order: has a follow-up card to clear.
     shaky: Vec<bool>,
     /// Per node, in `positions` order: its color label.
-    tints: Vec<Option<Tint>>,
+    tints: Rc<Vec<Option<Tint>>>,
     /// Per node, in `positions` order: how strongly the title is drawn
     /// (1 = fully), from the recall estimate.
     fade: Vec<f32>,
@@ -856,22 +858,135 @@ pub struct Scene {
     overlay: Option<Overlay>,
 }
 
-impl Scene {
-    pub fn new(
-        graph: &MapGraph,
-        viewport: Viewport,
-        marks: &Marks<'_>,
-        options: LinkOptions,
-        colors: Colors,
-    ) -> Self {
+/// The parts of a [`Scene`] that depend on the map only, not on how it is
+/// viewed (what is selected, hovered or dragged).
+struct SceneContent {
+    stamp: u64,
+    /// A concept's place in the lists.
+    index: HashMap<Uuid, usize>,
+    titles: Rc<Vec<SharedString>>,
+    tints: Rc<Vec<Option<Tint>>>,
+    edges: Rc<Vec<(usize, usize, EdgeKind)>>,
+    /// The ID of each of `edges`.
+    edge_ids: Vec<Uuid>,
+}
+
+impl SceneContent {
+    fn of(graph: &MapGraph) -> Self {
         let index: HashMap<Uuid, usize> = graph
             .nodes()
             .iter()
             .enumerate()
             .map(|(i, n)| (n.id, i))
             .collect();
+        let mut edges = Vec::with_capacity(graph.edges().len());
+        let mut edge_ids = Vec::with_capacity(graph.edges().len());
+        for edge in graph.edges() {
+            let (Some(&a), Some(&b)) = (index.get(&edge.from_node), index.get(&edge.to_node))
+            else {
+                continue;
+            };
+            edges.push((a, b, edge.kind));
+            edge_ids.push(edge.id);
+        }
+        Self {
+            stamp: graph.content(),
+            index,
+            titles: Rc::new(
+                graph
+                    .nodes()
+                    .iter()
+                    .map(|n| SharedString::from(n.title.clone()))
+                    .collect(),
+            ),
+            tints: Rc::new(graph.nodes().iter().map(|n| n.color).collect()),
+            edges: Rc::new(edges),
+            edge_ids,
+        }
+    }
+}
+
+/// What [`Scene::new`] keeps from one frame to the next, so that a redraw
+/// that only pans, zooms or hovers doesn't copy the whole map again (about
+/// 2 ms for 14,800 concepts). Each part is worked out again when the map's
+/// number for it (`MapGraph::content`, `revision`, `structure`) is another.
+#[derive(Default)]
+pub struct SceneCache {
+    content: Option<Rc<SceneContent>>,
+    /// `MapGraph::revision` and the positions.
+    positions: Option<(u64, Rc<Vec<Pos>>)>,
+    /// `MapGraph::structure`, the standings they came from, and the states.
+    states: Option<(u64, Rc<HashMap<Uuid, Standing>>, Rc<Vec<State>>)>,
+}
+
+impl SceneCache {
+    fn content(&mut self, graph: &MapGraph) -> Rc<SceneContent> {
+        match &self.content {
+            Some(content) if content.stamp == graph.content() => Rc::clone(content),
+            _ => {
+                let content = Rc::new(SceneContent::of(graph));
+                self.content = Some(Rc::clone(&content));
+                content
+            }
+        }
+    }
+
+    fn positions(&mut self, graph: &MapGraph) -> Rc<Vec<Pos>> {
+        match &self.positions {
+            Some((revision, positions)) if *revision == graph.revision() => Rc::clone(positions),
+            _ => {
+                let positions: Rc<Vec<Pos>> =
+                    Rc::new(graph.nodes().iter().map(|n| (n.x, n.y)).collect());
+                self.positions = Some((graph.revision(), Rc::clone(&positions)));
+                positions
+            }
+        }
+    }
+
+    /// The state of every concept. The standings are the same `Rc` for as
+    /// long as they are current (`OpenMap::standings`), so that tells whether
+    /// the states are.
+    fn states(
+        &mut self,
+        graph: &MapGraph,
+        standings: &Rc<HashMap<Uuid, Standing>>,
+    ) -> Rc<Vec<State>> {
+        match &self.states {
+            Some((structure, from, states))
+                if *structure == graph.structure() && Rc::ptr_eq(from, standings) =>
+            {
+                Rc::clone(states)
+            }
+            _ => {
+                let states: Rc<Vec<State>> = Rc::new(
+                    graph
+                        .nodes()
+                        .iter()
+                        .map(|n| standings.get(&n.id).map_or(State::Open, |s| s.state))
+                        .collect(),
+                );
+                self.states = Some((graph.structure(), Rc::clone(standings), Rc::clone(&states)));
+                states
+            }
+        }
+    }
+}
+
+impl Scene {
+    /// The scene of `graph` with `marks` on it. The parts that depend on the
+    /// map only come from `cache` when it is current.
+    pub fn new(
+        graph: &MapGraph,
+        cache: &mut SceneCache,
+        viewport: Viewport,
+        marks: &Marks<'_>,
+        options: LinkOptions,
+        colors: Colors,
+    ) -> Self {
+        let content = cache.content(graph);
+        let count = content.titles.len();
         // A marked node that no longer exists is just not shown.
-        let find = |id: Option<Uuid>| id.and_then(|id| index.get(&id).copied());
+        let find = |id: Option<Uuid>| id.and_then(|id| content.index.get(&id).copied());
         let link = marks.link.as_ref().and_then(|link| {
             Some(ScenePreview {
                 kind: link.kind,
@@ -882,60 +997,48 @@ impl Scene {
                     .and_then(|(id, allowed)| Some((find(Some(id))?, allowed))),
             })
         });
-        let mut edges = Vec::new();
-        let mut selected_link = None;
-        for edge in graph.edges() {
-            let (Some(&a), Some(&b)) = (index.get(&edge.from_node), index.get(&edge.to_node))
-            else {
-                continue;
-            };
-            if marks.selected_link == Some(edge.id) {
-                selected_link = Some(edges.len());
+        let selected_link = marks
+            .selected_link
+            .and_then(|id| content.edge_ids.iter().position(|&e| e == id));
+        // Only a few concepts are selected, shaky or have a handle side, and
+        // the reviewed ones are fewer than all: look those up, not every one.
+        let flags = |ids: &HashSet<Uuid>| {
+            let mut flags = vec![false; count];
+            for &i in ids.iter().filter_map(|id| content.index.get(id)) {
+                flags[i] = true;
             }
-            edges.push((a, b, edge.kind));
+            flags
+        };
+        let mut fades = vec![1.; count];
+        for (id, &recall) in marks.recall {
+            if let Some(&i) = content.index.get(id) {
+                fades[i] = fade(recall);
+            }
+        }
+        let mut handle_sides = vec![HandleSide::default(); count];
+        for (id, &side) in marks.handle_sides {
+            if let Some(&i) = content.index.get(id) {
+                handle_sides[i] = side;
+            }
         }
         Self {
-            titles: graph
-                .nodes()
-                .iter()
-                .map(|n| SharedString::from(n.title.clone()))
-                .collect(),
-            positions: graph.nodes().iter().map(|n| (n.x, n.y)).collect(),
-            edges,
+            titles: Rc::clone(&content.titles),
+            positions: cache.positions(graph),
+            edges: Rc::clone(&content.edges),
             viewport,
             hovered: find(marks.hovered),
-            selected: graph
-                .nodes()
-                .iter()
-                .map(|n| marks.selected.contains(&n.id))
-                .collect(),
-            states: graph
-                .nodes()
-                .iter()
-                .map(|n| marks.standings.get(&n.id).map_or(State::Open, |s| s.state))
-                .collect(),
-            shaky: graph
-                .nodes()
-                .iter()
-                .map(|n| marks.shaky.contains(&n.id))
-                .collect(),
-            fade: graph
-                .nodes()
-                .iter()
-                .map(|n| marks.recall.get(&n.id).map_or(1., |&recall| fade(recall)))
-                .collect(),
+            selected: flags(marks.selected),
+            states: cache.states(graph, &marks.standings),
+            shaky: flags(marks.shaky),
+            fade: fades,
             selected_link,
             handles: marks
                 .handles
                 .iter()
                 .filter_map(|&id| find(Some(id)))
                 .collect(),
-            tints: graph.nodes().iter().map(|n| n.color).collect(),
-            handle_sides: graph
-                .nodes()
-                .iter()
-                .map(|n| marks.handle_sides.get(&n.id).copied().unwrap_or_default())
-                .collect(),
+            tints: Rc::clone(&content.tints),
+            handle_sides,
             link,
             selection_box: marks.selection_box,
             editing: find(marks.renaming),
