@@ -29,9 +29,11 @@ Maps are saved automatically to `~/.local/share/nella/nella.db`.
 A map is a set of concepts joined by links.
 A link points from a prerequisite to the concept that needs it; cycles are not allowed.
 A **related** link (dashed, no arrow) joins two concepts that are easy to mix up; it never locks anything.
-Drag from the grey dot on a concept's right side onto the other concept, or hold Alt and Shift and drag from anywhere on a concept.
+Drag from the grey dot onto the other concept (it shows on the side of the concept your pointer is nearer to), or hold Alt and Shift and drag from anywhere on a concept.
 You can drop a link anywhere on the other concept.
 Two concepts have at most one link between them, of either kind.
+To link two concepts without dragging, select both and choose **Link** in the header: it offers each direction, or a related link.
+**Color** in the header gives the selected concepts a color label, a small band on the left edge of the concept.
 
 | Action      | How                                                |
 | ----------- | -------------------------------------------------- |
@@ -46,7 +48,7 @@ Two concepts have at most one link between them, of either kind.
 | Select all  | Ctrl+A                                             |
 
 Shortcuts work when the canvas has focus.
-The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map**, **Import…** and, at the bottom, **Settings…**.
+The header has buttons for **Link**, **Color**, **Auto-layout** and **Export**; the sidebar has **New map**, **Import…** and, at the bottom, **Settings…**.
 
 Under **Settings…**, **Links** picks how a prerequisite link is drawn: **Straight**, **Curved** or **Boxy** (right angles), and which sides of a concept it may use: the nearest of any, top and bottom only, left and right only, or always out of the bottom and into the top.
 
