@@ -8,15 +8,149 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
-use nella_core::model::{Millis, now_millis};
+use nella_core::Uuid;
+use nella_core::model::{MapGraph, Millis, now_millis};
 use nella_core::skill_tree;
-use nella_core::stats::{self, Forecast, Overview};
+use nella_core::stats::{self, Confusion, Forecast, Overrides, Overview, WeakPoint};
 
 use super::due::span;
 use super::{Editor, report};
 
 /// How many days the forecast bars cover, today included.
 const FORECAST_DAYS: usize = 14;
+
+/// How many weak key points and confusion pairs are listed.
+const LIST_LIMIT: usize = 10;
+
+/// A key point needs this many marks before it can be called weak: one bad
+/// day is not a pattern.
+const MIN_ATTEMPTS: u32 = 2;
+
+/// The key-point lists, as text ready to show: a line and a muted line under
+/// it for each entry.
+struct KeyPoints {
+    weak: Vec<(String, String)>,
+    confused: Vec<(String, String)>,
+    overrides: Overrides,
+}
+
+/// The title of concept `id`, or a stand-in if it has been deleted.
+fn title_of(graph: &MapGraph, id: Uuid) -> String {
+    graph
+        .node(id)
+        .map_or_else(|| "(deleted concept)".to_string(), |n| n.title.clone())
+}
+
+/// A weak key point: its wording, then where it is and how it was marked.
+fn weak_line(point: &WeakPoint, title: &str) -> (String, String) {
+    (
+        point.text.clone(),
+        format!(
+            "{title} · marked {} times: ✓ {}, ~ {}, ✗ {}, ⚠ {}",
+            point.attempts, point.covered, point.partial, point.missed, point.wrong
+        ),
+    )
+}
+
+/// A confusion pair: who was mixed up with whom, then how often and when.
+fn confusion_line(pair: &Confusion, title: &str, other: &str, now: Millis) -> (String, String) {
+    (
+        format!("{title} mixed up with {other}"),
+        format!(
+            "{} {} · last {} ago",
+            pair.count,
+            if pair.count == 1 { "time" } else { "times" },
+            span((now - pair.last).max(0))
+        ),
+    )
+}
+
+/// The lists for the open map's reviews.
+fn key_points(graph: &MapGraph, reviews: &[nella_core::review::Review], now: Millis) -> KeyPoints {
+    let weak = stats::weak_points(graph, reviews, MIN_ATTEMPTS)
+        .iter()
+        .take(LIST_LIMIT)
+        .map(|p| weak_line(p, &title_of(graph, p.node_id)))
+        .collect();
+    let confused = stats::confusions(reviews)
+        .iter()
+        .take(LIST_LIMIT)
+        .map(|c| {
+            confusion_line(
+                c,
+                &title_of(graph, c.node_id),
+                &title_of(graph, c.other_id),
+                now,
+            )
+        })
+        .collect();
+    KeyPoints {
+        weak,
+        confused,
+        overrides: stats::rating_overrides(reviews),
+    }
+}
+
+/// One entry of a list: a line, and a muted line under it.
+fn entry(lines: &(String, String), muted: Hsla) -> Div {
+    v_flex()
+        .child(div().child(lines.0.clone()))
+        .child(div().text_sm().text_color(muted).child(lines.1.clone()))
+}
+
+/// The key-point part of the dialog.
+fn key_points_section(kp: &KeyPoints, muted: Hsla) -> Div {
+    let note = |text: &'static str| div().text_sm().text_color(muted).child(text);
+    let o = kp.overrides;
+    let total = o.total() as usize;
+
+    let weak = v_flex()
+        .gap_2()
+        .child(heading("Weakest key points"))
+        .children(kp.weak.iter().map(|l| entry(l, muted)))
+        .child(note(if kp.weak.is_empty() {
+            "Nothing yet: a key point is listed once it has been marked at least twice \
+             in reviews made in nella, and not always ✓."
+        } else {
+            "Reviews imported from Anki are left out: their marks are made up from the rating."
+        }));
+
+    let confused = v_flex()
+        .gap_2()
+        .child(heading("Mixed up most often"))
+        .children(kp.confused.iter().map(|l| entry(l, muted)))
+        .child(note(if kp.confused.is_empty() {
+            "Nothing yet: pairs come from ⚠ marks where you named the other concept."
+        } else {
+            "From ⚠ marks where you named the other concept."
+        }));
+
+    let ratings = v_flex()
+        .gap_1()
+        .child(heading("Your rating against the marks"))
+        .child(row("Reviews counted", total.to_string(), muted))
+        .child(row(
+            "Same as suggested",
+            format!("{} ({})", o.agreed, share(o.agreed as usize, total)),
+            muted,
+        ))
+        .child(row(
+            "Easier than suggested",
+            format!("{} ({})", o.easier, share(o.easier as usize, total)),
+            muted,
+        ))
+        .child(row(
+            "Harder than suggested",
+            format!("{} ({})", o.harder, share(o.harder as usize, total)),
+            muted,
+        ))
+        .child(note(
+            "The suggestion is Again for any ✗ or ⚠, else Hard for any ~, else Good; \
+             Easy is never suggested. Give-ups and imported reviews are left out.",
+        ));
+
+    v_flex().gap_4().child(weak).child(confused).child(ratings)
+}
 
 /// Minutes east of UTC on this computer right now. Today's offset is used
 /// for every day, so a review from before a daylight-saving change can land
@@ -94,7 +228,14 @@ fn forecast_bars(forecast: &Forecast, muted: Hsla, bar: Hsla) -> Div {
 }
 
 /// Everything in the dialog, top to bottom.
-fn body(overview: &Overview, forecast: &Forecast, now: Millis, muted: Hsla, bar: Hsla) -> Div {
+fn body(
+    overview: &Overview,
+    forecast: &Forecast,
+    kp: &KeyPoints,
+    now: Millis,
+    muted: Hsla,
+    bar: Hsla,
+) -> Div {
     let o = overview;
     let concepts = v_flex()
         .gap_1()
@@ -152,6 +293,7 @@ fn body(overview: &Overview, forecast: &Forecast, now: Millis, muted: Hsla, bar:
         .child(reviews)
         .child(habit)
         .child(ahead)
+        .child(key_points_section(kp, muted))
 }
 
 impl Editor {
@@ -193,6 +335,7 @@ impl Editor {
         let offset = utc_offset_minutes();
         let overview = stats::overview(&schedules, &standings, &reviews, now, offset);
         let forecast = stats::forecast(&schedules, now, FORECAST_DAYS, offset);
+        let kp = key_points(&open.graph, &reviews, now);
         let name = open.graph.map().name.clone();
 
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -206,7 +349,7 @@ impl Editor {
                         .id("stats-body")
                         .max_h(px(520.))
                         .overflow_y_scroll()
-                        .child(body(&overview, &forecast, now, muted, bar)),
+                        .child(body(&overview, &forecast, &kp, now, muted, bar)),
                 )
                 .footer(
                     DialogFooter::new().child(
@@ -221,7 +364,54 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{days, duration, share};
+    use nella_core::Uuid;
+    use nella_core::stats::{Confusion, WeakPoint};
+
+    use super::{confusion_line, days, duration, share, weak_line};
+
+    #[test]
+    fn a_weak_point_line_names_the_concept_and_the_marks() {
+        let point = WeakPoint {
+            node_id: Uuid::nil(),
+            key_point_id: Uuid::nil(),
+            text: "Direction".to_string(),
+            attempts: 4,
+            covered: 1,
+            partial: 1,
+            missed: 1,
+            wrong: 1,
+            last: 0,
+        };
+        assert_eq!(
+            weak_line(&point, "Vectors"),
+            (
+                "Direction".to_string(),
+                "Vectors · marked 4 times: ✓ 1, ~ 1, ✗ 1, ⚠ 1".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_confusion_line_says_how_often_and_how_long_ago() {
+        let pair = |count| Confusion {
+            node_id: Uuid::nil(),
+            other_id: Uuid::nil(),
+            count,
+            last: 0,
+        };
+        let now = 3 * 60 * 60_000;
+        assert_eq!(
+            confusion_line(&pair(1), "Mean", "Median", now),
+            (
+                "Mean mixed up with Median".to_string(),
+                "1 time · last 3 h ago".to_string()
+            )
+        );
+        assert_eq!(
+            confusion_line(&pair(2), "A", "B", now).1,
+            "2 times · last 3 h ago"
+        );
+    }
 
     #[test]
     fn a_duration_reads_as_minutes_then_hours() {
