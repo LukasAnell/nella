@@ -1,3 +1,7 @@
+// A release build on Windows is a window app, without a console behind it.
+// Debug builds keep the console, so `cargo run` still shows panics and prints.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod editor;
 mod graph_view;
 mod math;
