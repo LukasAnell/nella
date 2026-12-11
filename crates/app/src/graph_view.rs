@@ -1377,8 +1377,11 @@ mod tests {
     fn a_link_across_the_view_is_painted_though_both_ends_are_off_screen() {
         let view = ((0., 0.), (500., 300.));
         assert!(link_in_view(view, (-600., 100.), (1100., 120.)));
-        assert!(!link_in_view(view, (-600., 900.), (1100., 920.)));
+        assert!(!link_in_view(view, (-600., 2000.), (1100., 2020.)));
         assert!(!link_in_view(view, (800., 0.), (900., 100.)));
+        // A long link below the view is kept while a curve could still swing
+        // up into it (the margin is 0.4 of the link's length).
+        assert!(link_in_view(view, (-600., 900.), (1100., 920.)));
     }
 
     #[test]
