@@ -13,8 +13,9 @@
 use std::collections::HashMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::model::now_millis;
@@ -51,13 +52,14 @@ fn inputs<'a>(
     }
 }
 
-/// "5 reviews (1 Again, 0 Hard, 3 Good, 1 Easy), 2 follow-up cards (1 right)
-/// in 12 min" for the end of a session; "nothing" if nothing was done.
-pub(super) fn summary_text(summary: &Summary) -> String {
-    let mut parts = Vec::new();
+/// The lines of the end-of-session dialog: "5 reviews: 1 Again, 0 Hard, 3
+/// Good, 1 Easy", "2 follow-up cards: 1 right" and "Time: 12 min". Empty if
+/// nothing was done.
+pub(super) fn summary_lines(summary: &Summary) -> Vec<String> {
+    let mut lines = Vec::new();
     if summary.reviews > 0 {
-        parts.push(format!(
-            "{} review{} ({} Again, {} Hard, {} Good, {} Easy)",
+        lines.push(format!(
+            "{} review{}: {} Again, {} Hard, {} Good, {} Easy",
             summary.reviews,
             if summary.reviews == 1 { "" } else { "s" },
             summary.again,
@@ -67,17 +69,17 @@ pub(super) fn summary_text(summary: &Summary) -> String {
         ));
     }
     if summary.cards > 0 {
-        parts.push(format!(
-            "{} follow-up card{} ({} right)",
+        lines.push(format!(
+            "{} follow-up card{}: {} right",
             summary.cards,
             if summary.cards == 1 { "" } else { "s" },
             summary.cards_right,
         ));
     }
-    if parts.is_empty() {
-        return "nothing".to_string();
+    if !lines.is_empty() {
+        lines.push(format!("Time: {}", span(summary.elapsed)));
     }
-    format!("{} in {}", parts.join(", "), span(summary.elapsed))
+    lines
 }
 
 impl Editor {
@@ -220,17 +222,39 @@ impl Editor {
         self.finish_study(study, window, cx);
     }
 
-    /// Tells what the session came to.
+    /// Tells what the session came to: a dialog with the tally, or a
+    /// notification if nothing was done.
     fn finish_study(&mut self, study: Study, window: &mut Window, cx: &mut Context<Self>) {
-        let summary = study.session.summary(now_millis());
-        let text = if summary.total() == 0 {
-            "Nothing to study right now.".to_string()
-        } else {
-            format!("Study session done: {}.", summary_text(&summary))
-        };
+        let lines = summary_lines(&study.session.summary(now_millis()));
         self.canvas_focus.focus(window, cx);
-        report(window, cx, Notification::info(text));
         cx.notify();
+        if lines.is_empty() {
+            report(
+                window,
+                cx,
+                Notification::info("Nothing to study right now."),
+            );
+            return;
+        }
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Study session done")
+                .child(
+                    v_flex().gap_1().children(
+                        lines
+                            .iter()
+                            .map(|line| div().child(SharedString::from(line.clone()))),
+                    ),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("close-study-summary")
+                            .primary()
+                            .label("Done")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
     }
 
     /// Whether a session is running on the open map.
@@ -272,7 +296,7 @@ impl Editor {
 mod tests {
     use nella_core::study::Summary;
 
-    use super::summary_text;
+    use super::summary_lines;
 
     fn summary() -> Summary {
         Summary {
@@ -288,8 +312,8 @@ mod tests {
     }
 
     #[test]
-    fn nothing_done_says_so() {
-        assert_eq!(summary_text(&summary()), "nothing");
+    fn nothing_done_gives_no_lines() {
+        assert!(summary_lines(&summary()).is_empty());
     }
 
     #[test]
@@ -304,8 +328,12 @@ mod tests {
             ..summary()
         };
         assert_eq!(
-            summary_text(&all),
-            "5 reviews (1 Again, 0 Hard, 3 Good, 1 Easy), 2 follow-up cards (1 right) in 12 min"
+            summary_lines(&all),
+            [
+                "5 reviews: 1 Again, 0 Hard, 3 Good, 1 Easy",
+                "2 follow-up cards: 1 right",
+                "Time: 12 min",
+            ]
         );
     }
 
@@ -317,14 +345,17 @@ mod tests {
             ..summary()
         };
         assert_eq!(
-            summary_text(&one),
-            "1 review (0 Again, 1 Hard, 0 Good, 0 Easy) in 12 min"
+            summary_lines(&one),
+            ["1 review: 0 Again, 1 Hard, 0 Good, 0 Easy", "Time: 12 min"]
         );
         let card = Summary {
             cards: 1,
             cards_right: 1,
             ..summary()
         };
-        assert_eq!(summary_text(&card), "1 follow-up card (1 right) in 12 min");
+        assert_eq!(
+            summary_lines(&card),
+            ["1 follow-up card: 1 right", "Time: 12 min"]
+        );
     }
 }
