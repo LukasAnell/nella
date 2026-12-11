@@ -219,9 +219,22 @@ pub struct MapGraph {
     edges: Vec<Edge>,
     /// Changes with every edit (`revision`).
     revision: Stamp,
+    /// Changes with every edit except moving concepts (`content`).
+    content: Stamp,
     /// Changes when a concept, a link or a key point is added or removed
     /// (`structure`).
     structure: Stamp,
+}
+
+/// How much an edit changes; each kind includes the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Edit {
+    /// Only where concepts are.
+    Move,
+    /// A text, a color or the order of key points.
+    Content,
+    /// A concept, a link or a key point added or removed.
+    Structure,
 }
 
 impl MapGraph {
@@ -237,6 +250,7 @@ impl MapGraph {
             nodes: Vec::new(),
             edges: Vec::new(),
             revision: Stamp::next(),
+            content: Stamp::next(),
             structure: Stamp::next(),
         }
     }
@@ -268,6 +282,7 @@ impl MapGraph {
             nodes,
             edges: Vec::with_capacity(edges.len()),
             revision: Stamp::next(),
+            content: Stamp::next(),
             structure: Stamp::next(),
         };
         for edge in edges {
@@ -303,18 +318,28 @@ impl MapGraph {
         self.revision.0
     }
 
-    /// Like [`revision`](Self::revision), but changed only when a concept, a
+    /// Like [`revision`](Self::revision), but not changed by moving concepts:
+    /// for what depends on the concepts' texts and colors, the links and the
+    /// order, not on where the concepts are.
+    pub fn content(&self) -> u64 {
+        self.content.0
+    }
+
+    /// Like [`content`](Self::content), but changed only when a concept, a
     /// link or a key point is added or removed (an undo or redo of one too),
-    /// not by moving or renaming a concept or editing a text: for what
-    /// depends on which concepts, links and key points there are.
+    /// not by editing a text or a color: for what depends on which concepts,
+    /// links and key points there are.
     pub fn structure(&self) -> u64 {
         self.structure.0
     }
 
     /// Marks an edit; every method that changes the map calls it.
-    fn touch(&mut self, structural: bool) {
+    fn touch(&mut self, edit: Edit) {
         self.revision = Stamp::next();
-        if structural {
+        if edit >= Edit::Content {
+            self.content = self.revision;
+        }
+        if edit == Edit::Structure {
             self.structure = self.revision;
         }
     }
@@ -336,7 +361,7 @@ impl MapGraph {
     pub fn rename(&mut self, name: impl Into<String>) {
         self.map.name = name.into();
         self.map.updated = now_millis();
-        self.touch(false);
+        self.touch(Edit::Content);
     }
 
     /// Adds a node with empty notes and reference, no key points and an
@@ -359,7 +384,7 @@ impl MapGraph {
             updated: now,
         });
         self.map.updated = now;
-        self.touch(true);
+        self.touch(Edit::Structure);
         id
     }
 
@@ -396,7 +421,7 @@ impl MapGraph {
     pub fn add_key_point(&mut self, node: Uuid, text: impl Into<String>) -> Option<Uuid> {
         let id = Uuid::now_v7();
         let text = text.into();
-        self.edit_node_as(node, true, |n| {
+        self.edit_node_as(node, Edit::Structure, |n| {
             // `edit_node_as` has already set `updated` to now.
             let now = n.updated;
             n.key_points.push(KeyPoint {
@@ -461,7 +486,9 @@ impl MapGraph {
             .iter()
             .position(|k| k.id == point)?;
         let mut removed = None;
-        self.edit_node_as(node, true, |n| removed = Some(n.key_points.remove(index)));
+        self.edit_node_as(node, Edit::Structure, |n| {
+            removed = Some(n.key_points.remove(index))
+        });
         removed.map(|k| (index, k))
     }
 
@@ -479,7 +506,7 @@ impl MapGraph {
             return Err(LoadError::WrongMap(point.id));
         };
         self.check_new_record(point.id, map_id)?;
-        self.edit_node_as(node, true, |n| {
+        self.edit_node_as(node, Edit::Structure, |n| {
             point.updated = n.updated;
             let at = index.min(n.key_points.len());
             n.key_points.insert(at, point);
@@ -489,7 +516,7 @@ impl MapGraph {
 
     /// Returns `false` if the map has no such node.
     pub fn move_node(&mut self, id: Uuid, x: f32, y: f32) -> bool {
-        self.edit_node(id, |n| (n.x, n.y) = (x, y))
+        self.edit_node_as(id, Edit::Move, |n| (n.x, n.y) = (x, y))
     }
 
     /// Moves many nodes at once, each to its place, in one pass over the
@@ -518,17 +545,16 @@ impl MapGraph {
         }
         if !moves.is_empty() {
             self.map.updated = now;
-            self.touch(false);
+            self.touch(Edit::Move);
         }
         true
     }
 
     fn edit_node(&mut self, id: Uuid, edit: impl FnOnce(&mut Node)) -> bool {
-        self.edit_node_as(id, false, edit)
+        self.edit_node_as(id, Edit::Content, edit)
     }
 
-    /// `structural` is true for an edit that adds or removes a key point.
-    fn edit_node_as(&mut self, id: Uuid, structural: bool, edit: impl FnOnce(&mut Node)) -> bool {
+    fn edit_node_as(&mut self, id: Uuid, kind: Edit, edit: impl FnOnce(&mut Node)) -> bool {
         let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
             return false;
         };
@@ -536,7 +562,7 @@ impl MapGraph {
         node.updated = now;
         edit(node);
         self.map.updated = now;
-        self.touch(structural);
+        self.touch(kind);
         true
     }
 
@@ -563,7 +589,7 @@ impl MapGraph {
         }
         self.edges = kept;
         self.map.updated = now_millis();
-        self.touch(true);
+        self.touch(Edit::Structure);
         Some(RemovedNode { index, node, edges })
     }
 
@@ -583,7 +609,7 @@ impl MapGraph {
         node.updated = now;
         self.nodes.insert(index.min(self.nodes.len()), node);
         self.map.updated = now;
-        self.touch(true);
+        self.touch(Edit::Structure);
         // Ascending positions rebuild the original order: every earlier link
         // is back in place by the time each one is inserted.
         for (i, edge) in edges {
@@ -611,7 +637,7 @@ impl MapGraph {
             updated: now,
         });
         self.map.updated = now;
-        self.touch(true);
+        self.touch(Edit::Structure);
         Ok(id)
     }
 
@@ -654,7 +680,7 @@ impl MapGraph {
             updated: now,
         });
         self.map.updated = now;
-        self.touch(true);
+        self.touch(Edit::Structure);
         Ok(id)
     }
 
@@ -722,7 +748,7 @@ impl MapGraph {
     pub(crate) fn take_edge(&mut self, id: Uuid) -> Option<(usize, Edge)> {
         let index = self.edges.iter().position(|e| e.id == id)?;
         self.map.updated = now_millis();
-        self.touch(true);
+        self.touch(Edit::Structure);
         Some((index, self.edges.remove(index)))
     }
 
@@ -740,7 +766,7 @@ impl MapGraph {
         edge.updated = now;
         self.edges.insert(index.min(self.edges.len()), edge);
         self.map.updated = now;
-        self.touch(true);
+        self.touch(Edit::Structure);
         Ok(())
     }
 
@@ -825,6 +851,7 @@ impl MapGraph {
                 })
                 .collect(),
             revision: Stamp::next(),
+            content: Stamp::next(),
             structure: Stamp::next(),
         }
     }
@@ -1576,20 +1603,30 @@ mod tests {
         assert_eq!(rebuilt, Ok(copy));
     }
 
-    /// Runs `edit` and returns the revision and structure numbers before and
-    /// after.
-    fn stamps_around(g: &mut MapGraph, edit: impl FnOnce(&mut MapGraph)) -> [(u64, u64); 2] {
-        let before = (g.revision(), g.structure());
+    /// Runs `edit` and returns the revision, content and structure numbers
+    /// before and after.
+    fn stamps_around(g: &mut MapGraph, edit: impl FnOnce(&mut MapGraph)) -> [[u64; 3]; 2] {
+        let stamps = |g: &MapGraph| [g.revision(), g.content(), g.structure()];
+        let before = stamps(g);
         edit(g);
-        [before, (g.revision(), g.structure())]
+        [before, stamps(g)]
     }
 
-    /// Asserts that `edit` changes the revision, and the structure too if
-    /// `structural`.
-    fn changes(g: &mut MapGraph, name: &str, structural: bool, edit: impl FnOnce(&mut MapGraph)) {
+    /// Asserts that `edit` changes the revision, and the content and the
+    /// structure as far as `kind` says.
+    fn changes(g: &mut MapGraph, name: &str, kind: Edit, edit: impl FnOnce(&mut MapGraph)) {
         let [before, after] = stamps_around(g, edit);
-        assert_ne!(before.0, after.0, "{name} left the revision");
-        assert_eq!(before.1 != after.1, structural, "{name}: structure");
+        assert_ne!(before[0], after[0], "{name} left the revision");
+        assert_eq!(
+            before[1] != after[1],
+            kind >= Edit::Content,
+            "{name}: content"
+        );
+        assert_eq!(
+            before[2] != after[2],
+            kind == Edit::Structure,
+            "{name}: structure"
+        );
     }
 
     #[test]
@@ -1599,50 +1636,50 @@ mod tests {
         let point = g.add_key_point(a, "first").unwrap();
         g.add_key_point(a, "second").unwrap();
         let link = g.add_requires(a, b).unwrap();
-        changes(&mut g, "rename", false, |g| g.rename("Other"));
-        changes(&mut g, "rename_node", false, |g| {
+        changes(&mut g, "rename", Edit::Content, |g| g.rename("Other"));
+        changes(&mut g, "rename_node", Edit::Content, |g| {
             g.rename_node(a, "A2");
         });
-        changes(&mut g, "set_notes", false, |g| {
+        changes(&mut g, "set_notes", Edit::Content, |g| {
             g.set_notes(a, "n");
         });
-        changes(&mut g, "set_reference", false, |g| {
+        changes(&mut g, "set_reference", Edit::Content, |g| {
             g.set_reference(a, "r");
         });
-        changes(&mut g, "set_reference_locked", false, |g| {
+        changes(&mut g, "set_reference_locked", Edit::Content, |g| {
             g.set_reference_locked(a, true);
         });
-        changes(&mut g, "set_color", false, |g| {
+        changes(&mut g, "set_color", Edit::Content, |g| {
             g.set_color(a, Some(Tint::Teal));
         });
-        changes(&mut g, "set_key_point", false, |g| {
+        changes(&mut g, "set_key_point", Edit::Content, |g| {
             g.set_key_point(a, point, "y");
         });
-        changes(&mut g, "move_key_point", false, |g| {
+        changes(&mut g, "move_key_point", Edit::Content, |g| {
             g.move_key_point(a, point, 1);
         });
-        changes(&mut g, "move_node", false, |g| {
+        changes(&mut g, "move_node", Edit::Move, |g| {
             g.move_node(a, 5., 6.);
         });
-        changes(&mut g, "move_nodes", false, |g| {
+        changes(&mut g, "move_nodes", Edit::Move, |g| {
             g.move_nodes(&[(a, (1., 1.)), (b, (2., 2.))]);
         });
-        changes(&mut g, "add_node", true, |g| {
+        changes(&mut g, "add_node", Edit::Structure, |g| {
             g.add_node("D", 0., 0.);
         });
-        changes(&mut g, "add_key_point", true, |g| {
+        changes(&mut g, "add_key_point", Edit::Structure, |g| {
             g.add_key_point(b, "x");
         });
-        changes(&mut g, "remove_key_point", true, |g| {
+        changes(&mut g, "remove_key_point", Edit::Structure, |g| {
             g.remove_key_point(a, point);
         });
-        changes(&mut g, "add_related", true, |g| {
+        changes(&mut g, "add_related", Edit::Structure, |g| {
             g.add_related(b, c).unwrap();
         });
-        changes(&mut g, "remove_edge", true, |g| {
+        changes(&mut g, "remove_edge", Edit::Structure, |g| {
             g.remove_edge(link);
         });
-        changes(&mut g, "remove_node", true, |g| {
+        changes(&mut g, "remove_node", Edit::Structure, |g| {
             g.remove_node(c);
         });
     }
@@ -1653,16 +1690,16 @@ mod tests {
         let a = ids[0];
         let first = g.add_key_point(a, "one").unwrap();
         let (index, point) = g.take_key_point(a, first).unwrap();
-        changes(&mut g, "restore_key_point", true, |g| {
+        changes(&mut g, "restore_key_point", Edit::Structure, |g| {
             g.restore_key_point(a, index, point).unwrap();
         });
         let link = g.add_requires(ids[0], ids[1]).unwrap();
         let (index, edge) = g.take_edge(link).unwrap();
-        changes(&mut g, "restore_edge", true, |g| {
+        changes(&mut g, "restore_edge", Edit::Structure, |g| {
             g.restore_edge(index, edge).unwrap();
         });
         let removed = g.take_node(ids[1]).unwrap();
-        changes(&mut g, "restore_node", true, |g| {
+        changes(&mut g, "restore_node", Edit::Structure, |g| {
             g.restore_node(removed).unwrap();
         });
     }
