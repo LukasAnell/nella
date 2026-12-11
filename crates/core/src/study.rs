@@ -361,7 +361,21 @@ mod tests {
 
     #[test]
     fn a_locked_concept_that_is_due_is_left_out_too() {
-        // B was reviewed long ago, then A (its prerequisite) was failed.
+        // Both were failed (Again), B earlier: B is due but locked by A.
+        let (mut g, ids) = map(&["A", "B"]);
+        g.add_requires(ids[0], ids[1]).unwrap();
+        let reviews = [
+            review(ids[1], NOW - 40 * DAY, Rating::Again),
+            review(ids[0], NOW - 30 * DAY, Rating::Again),
+        ];
+        let queue = queue_of(&g, &reviews, &[], &HashMap::new(), 10);
+        assert_eq!(queue, [concept(ids[0])]);
+    }
+
+    #[test]
+    fn an_at_risk_concept_that_is_due_stays_in() {
+        // B was passed, then A (its prerequisite) was failed: B is at risk,
+        // which blocks nothing, so it is still reviewed when due.
         let (mut g, ids) = map(&["A", "B"]);
         g.add_requires(ids[0], ids[1]).unwrap();
         let reviews = [
@@ -369,7 +383,7 @@ mod tests {
             review(ids[0], NOW - 30 * DAY, Rating::Again),
         ];
         let queue = queue_of(&g, &reviews, &[], &HashMap::new(), 10);
-        assert_eq!(queue, [concept(ids[0])]);
+        assert_eq!(queue, [concept(ids[1]), concept(ids[0])]);
     }
 
     #[test]
@@ -422,17 +436,18 @@ mod tests {
             pulled: &pulled,
             follow_ups: &follow_ups,
         };
-        let mut session = Session::new(NOW, 10);
-        assert_eq!(session.next(&inputs, NOW), Some(concept(ids[0])));
-        session.skip(concept(ids[0]));
-        assert_eq!(session.next(&inputs, NOW), Some(concept(ids[1])));
-        session.skip(concept(ids[1]));
+        // The card comes first: new concepts are last in the queue.
         let item = Item::FollowUp {
             review_id: card.review_id,
             key_point_id: card.key_point_id,
         };
+        let mut session = Session::new(NOW, 10);
         assert_eq!(session.next(&inputs, NOW), Some(item));
         session.skip(item);
+        assert_eq!(session.next(&inputs, NOW), Some(concept(ids[0])));
+        session.skip(concept(ids[0]));
+        assert_eq!(session.next(&inputs, NOW), Some(concept(ids[1])));
+        session.skip(concept(ids[1]));
         assert_eq!(session.next(&inputs, NOW), None);
     }
 
