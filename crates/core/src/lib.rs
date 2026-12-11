@@ -11,6 +11,7 @@ pub mod settings;
 pub mod skill_tree;
 pub mod stats;
 pub mod store;
+pub mod study;
 
 /// Re-exported so front ends can name record IDs without depending on `uuid`.
 pub use uuid::Uuid;
