@@ -15,7 +15,8 @@ use nella_core::Uuid;
 use nella_core::model::{MapGraph, Millis, now_millis};
 use nella_core::skill_tree::{self, Standing};
 use nella_core::stats::{
-    self, Blocker, Calendar, Confusion, Dependents, Forecast, Overrides, Overview, WeakPoint,
+    self, Blocker, Calendar, Confusion, Dependents, Forecast, Overrides, Overview, RetentionBucket,
+    WeakPoint,
 };
 
 use super::due::span;
@@ -283,6 +284,55 @@ fn graph_section(lines: &GraphLines, muted: Hsla) -> Div {
     v_flex().gap_4().child(needed).child(blocking).child(chain)
 }
 
+/// A gap between two reviews as "Under a day", "1 day", "2 to 3 days" or
+/// "91 days or more".
+fn gap_label(bucket: &RetentionBucket) -> String {
+    match (bucket.from_days, bucket.to_days) {
+        (0, Some(0)) => "Under a day".to_string(),
+        (from, Some(to)) if from == to => days(from),
+        (from, Some(to)) => format!("{from} to {to} days"),
+        (from, None) => format!("{from} days or more"),
+    }
+}
+
+/// The share passed and the counts behind it: "87% (13 of 15)".
+fn retention_value(passed: u32, reviews: u32) -> String {
+    format!(
+        "{} ({passed} of {reviews})",
+        share(passed as usize, reviews as usize)
+    )
+}
+
+/// The true-retention part of the dialog: how often a concept was still
+/// remembered, by the time since its previous review, next to the retention
+/// the settings ask for.
+fn retention_section(buckets: &[RetentionBucket], desired: f32, muted: Hsla) -> Div {
+    let reviews: u32 = buckets.iter().map(|b| b.reviews).sum();
+    let passed: u32 = buckets.iter().map(|b| b.passed).sum();
+    let note = if buckets.is_empty() {
+        "Nothing yet: no concept has been reviewed twice.".to_string()
+    } else {
+        format!(
+            "Reviews not rated Again, by the days since the concept's previous review. \
+             Settings ask for {:.0}%; that only fits a review made when it was due, not one \
+             made early or late.",
+            desired * 100.
+        )
+    };
+    v_flex()
+        .gap_1()
+        .child(heading("True retention"))
+        .children(
+            buckets
+                .iter()
+                .map(|b| row(gap_label(b), retention_value(b.passed, b.reviews), muted)),
+        )
+        .children(
+            (!buckets.is_empty()).then(|| row("All gaps", retention_value(passed, reviews), muted)),
+        )
+        .child(div().text_sm().text_color(muted).child(note))
+}
+
 /// Minutes east of UTC on this computer right now. Today's offset is used
 /// for every day, so a review from before a daylight-saving change can land
 /// up to an hour off (only visible near midnight).
@@ -323,11 +373,11 @@ fn heading(text: &'static str) -> Div {
 }
 
 /// A label on the left and its value on the right.
-fn row(label: &'static str, value: impl Into<SharedString>, muted: Hsla) -> Div {
+fn row(label: impl Into<SharedString>, value: impl Into<SharedString>, muted: Hsla) -> Div {
     h_flex()
         .justify_between()
         .gap_4()
-        .child(div().text_color(muted).child(label))
+        .child(div().text_color(muted).child(label.into()))
         .child(div().child(value.into()))
 }
 
@@ -602,6 +652,8 @@ impl Editor {
             HEATMAP_WEEKS,
         );
         let kp = key_points(&open.graph, &reviews, now);
+        let retention = stats::true_retention(&reviews);
+        let desired = self.settings.desired_retention();
         let links = graph_lines(&open.graph, &standings);
         let name = open.graph.map().name.clone();
 
@@ -620,6 +672,7 @@ impl Editor {
                             v_flex()
                                 .gap_4()
                                 .child(body(&overview, &forecast, &calendar, &kp, now, muted, bar))
+                                .child(retention_section(&retention, desired, muted))
                                 .child(graph_section(&links, muted)),
                         ),
                 )
@@ -637,11 +690,13 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use nella_core::Uuid;
-    use nella_core::stats::{Blocker, Calendar, Confusion, Dependents, WeakPoint, calendar};
+    use nella_core::stats::{
+        Blocker, Calendar, Confusion, Dependents, RetentionBucket, WeakPoint, calendar,
+    };
 
     use super::{
-        blocker_line, concepts, confusion_line, date_text, day_tip, days, duration, level,
-        month_labels, needed_line, share, weak_line,
+        blocker_line, concepts, confusion_line, date_text, day_tip, days, duration, gap_label,
+        level, month_labels, needed_line, retention_value, share, weak_line,
     };
 
     #[test]
@@ -799,5 +854,25 @@ mod tests {
         assert_eq!(share(0, 0), "0%");
         assert_eq!(share(1, 3), "33%");
         assert_eq!(share(5, 5), "100%");
+    }
+
+    #[test]
+    fn a_gap_reads_as_a_range_of_days() {
+        let gap = |from_days, to_days| RetentionBucket {
+            from_days,
+            to_days,
+            reviews: 1,
+            passed: 1,
+        };
+        assert_eq!(gap_label(&gap(0, Some(0))), "Under a day");
+        assert_eq!(gap_label(&gap(1, Some(1))), "1 day");
+        assert_eq!(gap_label(&gap(2, Some(3))), "2 to 3 days");
+        assert_eq!(gap_label(&gap(91, None)), "91 days or more");
+    }
+
+    #[test]
+    fn a_retention_value_gives_the_percent_and_the_counts() {
+        assert_eq!(retention_value(13, 15), "87% (13 of 15)");
+        assert_eq!(retention_value(0, 0), "0% (0 of 0)");
     }
 }
