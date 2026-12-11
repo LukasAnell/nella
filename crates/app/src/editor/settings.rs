@@ -42,6 +42,8 @@ struct Fields {
     link_style: Rc<Cell<LinkStyle>>,
     /// The chosen link ends, kept like `allow_paste`.
     link_ends: Rc<Cell<LinkEnds>>,
+    /// Whether the performance overlay is shown, kept like `allow_paste`.
+    performance_overlay: Rc<Cell<bool>>,
 }
 
 /// The themes in the order the dialog lists them, with their labels.
@@ -166,6 +168,7 @@ impl Editor {
         settings.set_theme(fields.theme.get());
         settings.set_link_style(fields.link_style.get());
         settings.set_link_ends(fields.link_ends.get());
+        settings.set_performance_overlay(fields.performance_overlay.get());
         if let Err(e) = settings.save(path) {
             report(window, cx, format!("Couldn't save the settings: {e}"));
             return false;
@@ -232,6 +235,7 @@ impl Editor {
             theme: Rc::new(Cell::new(self.settings.theme())),
             link_style: Rc::new(Cell::new(self.settings.link_style())),
             link_ends: Rc::new(Cell::new(self.settings.link_ends())),
+            performance_overlay: Rc::new(Cell::new(self.settings.performance_overlay())),
         };
         // Enter in any field does the same as the Save button.
         for field in [&fields.key, &fields.model, &fields.timer, &fields.retention] {
@@ -269,6 +273,7 @@ impl Editor {
             let theme_state = fields.theme.clone();
             let link_state = fields.link_style.clone();
             let ends_state = fields.link_ends.clone();
+            let overlay_state = fields.performance_overlay.clone();
             dialog
                 .title("Settings")
                 .w(px(520.))
@@ -380,6 +385,25 @@ impl Editor {
                              means more frequent reviews. Changing it moves every due date; no \
                              review is lost."
                         )))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Performance"))
+                        .child(
+                            Checkbox::new("performance-overlay")
+                                .label("Show the performance overlay")
+                                .checked(overlay_state.get())
+                                .on_click({
+                                    let overlay_state = overlay_state.clone();
+                                    move |checked, window, _| {
+                                        overlay_state.set(*checked);
+                                        // The dialog is rebuilt on a redraw.
+                                        window.refresh();
+                                    }
+                                }),
+                        )
+                        .child(note(
+                            "A small box over the map with the frame time and how much is \
+                             drawn. Off by default; it costs nothing while off."
+                                .to_string(),
+                        ))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Free tier"))
                         .child(note(
                             "Generate sends the concept's title, the map's name and its \
