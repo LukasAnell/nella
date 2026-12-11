@@ -67,7 +67,8 @@ A map is a set of concepts. A link points from a prerequisite to the concept tha
 
 Shortcuts work when the canvas has focus.
 **Auto-layout** and **Export** are in the header; **New map**, **Import…** and **Settings…** are in the sidebar.
-**Auto-layout** opens a menu of arrangements: top to bottom, bottom to top, left to right, radial and a compact grid. All of them put prerequisites first, and one Undo puts the concepts back.
+**Auto-layout** opens a menu of arrangements: top to bottom, bottom to top, left to right, radial (compact, or spread out with one ring per layer) and a compact grid.
+All of them put prerequisites first, and one Undo puts the concepts back.
 When you zoom out below 40 %, concept titles are hidden so a big map stays smooth.
 
 ### Concepts

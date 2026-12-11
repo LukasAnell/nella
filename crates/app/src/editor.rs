@@ -61,11 +61,12 @@ fn link_options(settings: &Settings) -> graph_view::LinkOptions {
 const NEW_CONCEPT: &str = "New concept";
 
 /// The Auto-layout menu: each arrangement with its label.
-const ARRANGEMENTS: [(Arrangement, &str); 5] = [
+const ARRANGEMENTS: [(Arrangement, &str); 6] = [
     (Arrangement::TopDown, "Top to bottom"),
     (Arrangement::BottomUp, "Bottom to top"),
     (Arrangement::LeftToRight, "Left to right"),
-    (Arrangement::Radial, "Radial"),
+    (Arrangement::Radial, "Radial (compact)"),
+    (Arrangement::RadialSpread, "Radial (spread out)"),
     (Arrangement::Grid, "Compact grid"),
 ];
 

@@ -196,8 +196,11 @@ pub enum Arrangement {
     /// Prerequisites on the left; layers are columns.
     LeftToRight,
     /// Layers are rings around the first layer, which is in the middle; a
-    /// wide layer fills several rings.
+    /// wide layer fills several rings, so the picture stays small.
     Radial,
+    /// Like [`Arrangement::Radial`] but every layer is exactly one ring,
+    /// however wide: easy to read, and very large for a wide layer.
+    RadialSpread,
     /// All concepts in reading order (prerequisites first) in a block about
     /// twice as wide as tall, with no gaps for layers.
     Grid,
@@ -205,11 +208,12 @@ pub enum Arrangement {
 
 impl Arrangement {
     /// Every arrangement, in the order a menu lists them.
-    pub const ALL: [Arrangement; 5] = [
+    pub const ALL: [Arrangement; 6] = [
         Arrangement::TopDown,
         Arrangement::BottomUp,
         Arrangement::LeftToRight,
         Arrangement::Radial,
+        Arrangement::RadialSpread,
         Arrangement::Grid,
     ];
 }
@@ -245,7 +249,8 @@ pub fn arrange(
             let positions = layout(node_count, edges, &turned)?;
             Ok(positions.into_iter().map(|(x, y)| (y, x)).collect())
         }
-        Arrangement::Radial => radial(node_count, edges, spacing),
+        Arrangement::Radial => radial(node_count, edges, spacing, false),
+        Arrangement::RadialSpread => radial(node_count, edges, spacing, true),
         Arrangement::Grid => grid(node_count, edges, spacing),
     }
 }
@@ -262,14 +267,25 @@ fn ring_capacity(radius: f32, step: f32) -> usize {
     }
 }
 
+/// The radius at which `n` nodes a `step` apart fill one ring.
+fn ring_radius(n: usize, step: f32) -> f32 {
+    if n < 2 {
+        0.
+    } else {
+        step / (2. * (PI / n as f32).sin())
+    }
+}
+
 /// Rings: each layer starts on a ring one step outside the last and takes as
 /// many nodes as fit a step apart; the rest go on rings a step further out. The
-/// first layer starts in the middle with one node. Unlinked nodes are placed
-/// as in [`layout`].
+/// first layer starts in the middle with one node. With `spread` a layer is
+/// one ring, as big as it needs to be, instead. Unlinked nodes are placed as
+/// in [`layout`].
 fn radial(
     node_count: usize,
     edges: &[(usize, usize)],
     spacing: &Spacing,
+    spread: bool,
 ) -> Result<Vec<Pos>, LayoutError> {
     let Layers { layers, unlinked } = layered(node_count, edges)?;
     // Centres of two nodes are at least this far apart, which keeps two
@@ -280,11 +296,19 @@ fn radial(
     let mut outer = 0.;
     for (d, layer) in layers.iter().enumerate() {
         let mut radius = if d == 0 { 0. } else { outer + step };
+        if spread {
+            radius = radius.max(ring_radius(layer.len(), step));
+        }
         let mut rest = layer.as_slice();
         // A layer too wide for one ring fills several, a step apart: a ring
         // as long as the layer would make the map huge.
         while !rest.is_empty() {
-            let (ring, after) = rest.split_at(ring_capacity(radius, step).min(rest.len()));
+            let room = if spread {
+                rest.len()
+            } else {
+                ring_capacity(radius, step).min(rest.len())
+            };
+            let (ring, after) = rest.split_at(room);
             for (k, &node) in ring.iter().enumerate() {
                 // From straight below the middle, so a chain runs downwards
                 // as it does in `TopDown`.
@@ -707,6 +731,27 @@ mod tests {
         let height = pos.iter().map(|p| p.1).fold(0., f32::max) + s.node_height;
         assert!(width < 4_000. && height < 4_000., "{width} x {height}");
         assert_no_overlap(&pos, &s);
+    }
+
+    #[test]
+    fn radial_spread_keeps_each_layer_on_one_ring() {
+        let s = Spacing::default();
+        // One root with 30 dependents: the compact radial needs several rings
+        // for them.
+        let edges: Vec<_> = (1..31).map(|i| (0, i)).collect();
+        let pos = arrange(Arrangement::RadialSpread, 31, &edges, &s).unwrap();
+        let centre = |n: usize| (pos[n].0 + s.node_width / 2., pos[n].1 + s.node_height / 2.);
+        let from_root = |n: usize| {
+            let (c, r) = (centre(0), centre(n));
+            ((c.0 - r.0).powi(2) + (c.1 - r.1).powi(2)).sqrt()
+        };
+        let ring = from_root(1);
+        for n in 2..31 {
+            assert!((from_root(n) - ring).abs() < 0.01, "node {n}");
+        }
+        let compact = arrange(Arrangement::Radial, 31, &edges, &s).unwrap();
+        let width = |p: &[Pos]| p.iter().map(|p| p.0).fold(0., f32::max);
+        assert!(width(&pos) > width(&compact), "spread should be wider");
     }
 
     #[test]
