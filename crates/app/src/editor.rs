@@ -45,6 +45,14 @@ use generate::Generating;
 use review::Reviewing;
 
 /// Title of a concept that has just been added.
+/// How the settings ask requires-links to be drawn.
+fn link_options(settings: &Settings) -> graph_view::LinkOptions {
+    graph_view::LinkOptions {
+        style: settings.link_style(),
+        ends: settings.link_ends(),
+    }
+}
+
 const NEW_CONCEPT: &str = "New concept";
 
 /// A drag on the canvas, from left-button down until it's released.
@@ -669,6 +677,10 @@ impl Editor {
             state.select_all(window, cx);
             state.focus(window, cx);
         });
+        // This usually runs inside a mouse-down on the canvas, and GPUI then
+        // gives the canvas the focus (after our handler) unless told not to:
+        // the field would lose the cursor the moment it opened.
+        window.prevent_default();
         if let Some(open) = &mut self.open {
             open.renaming = Some(Renaming { id, input });
         }
@@ -838,7 +850,7 @@ impl Editor {
             None => {
                 open.selected = graph_view::hit_link(
                     &open.graph,
-                    self.settings.link_style(),
+                    link_options(&self.settings),
                     at,
                     open.viewport.zoom,
                 )
@@ -1010,7 +1022,22 @@ impl Editor {
             return;
         }
         let shift = event.modifiers.shift;
-        match graph_view::hit_test(&open.graph, &open.selected.nodes, at) {
+        let hit = graph_view::hit_test(&open.graph, &open.selected.nodes, at);
+        // Alt (with Shift: a related link) turns a drag that starts anywhere
+        // on a concept into a link, so the small handles aren't the only way.
+        if let (Some(from), Some(kind)) =
+            (hit, graph_view::link_gesture(event.modifiers.alt, shift))
+        {
+            open.drag = Some(Drag::Link {
+                kind,
+                from,
+                to: at,
+                target: None,
+            });
+            cx.notify();
+            return;
+        }
+        match hit {
             Some(id) if event.click_count == 2 => {
                 self.start_rename(id, false, window, cx);
                 return;
@@ -1037,7 +1064,7 @@ impl Editor {
             None => {
                 let link = graph_view::hit_link(
                     &open.graph,
-                    self.settings.link_style(),
+                    link_options(&self.settings),
                     at,
                     open.viewport.zoom,
                 );
@@ -1302,7 +1329,7 @@ impl Editor {
             &open.graph,
             open.viewport,
             &marks,
-            self.settings.link_style(),
+            link_options(&self.settings),
             Colors::new(theme),
         );
         let selected = match open.selected.nodes.len() {

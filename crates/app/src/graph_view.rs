@@ -10,7 +10,7 @@ use nella_core::Uuid;
 /// A point in graph space (unzoomed, unpanned), as stored on nodes.
 pub use nella_core::layout::Pos;
 use nella_core::model::{EdgeKind, MapGraph, Node};
-use nella_core::settings::LinkStyle;
+use nella_core::settings::{LinkEnds, LinkStyle};
 use nella_core::skill_tree::{Standing, State};
 
 /// Node size in graph units; the same as `layout::Spacing::default()`.
@@ -139,8 +139,8 @@ pub fn nodes_in_box(graph: &MapGraph, a: Pos, b: Pos) -> impl Iterator<Item = Uu
 }
 
 /// Where a concept's link handle sits: the middle of its bottom edge. A link
-/// dragged out of it follows the pointer from here; the finished link may
-/// leave from another side (see [`anchors`]).
+/// dragged out of it starts here; the finished link may leave from another
+/// side (see [`anchors`]).
 fn handle_center(x: f32, y: f32) -> Pos {
     (x + NODE_W / 2., y + NODE_H)
 }
@@ -197,33 +197,54 @@ fn distance2(a: Pos, b: Pos) -> f32 {
     (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)
 }
 
-/// The side of the concept at `node` (its top-left corner) whose middle is
-/// nearest to `p`.
-fn nearest_side(node: Pos, p: Pos) -> (Pos, Side) {
+/// Whether a requires-link may start (`start`) or end (not `start`) on
+/// `side`.
+fn allowed(ends: LinkEnds, side: Side, start: bool) -> bool {
+    match ends {
+        LinkEnds::Anywhere => true,
+        LinkEnds::TopBottom => side.is_vertical(),
+        LinkEnds::Sides => !side.is_vertical(),
+        LinkEnds::BottomToTop => side == if start { Side::Bottom } else { Side::Top },
+    }
+}
+
+/// Of the sides of the concept at `node` (its top-left corner) that a link
+/// may start (`start`) or end on, the one whose middle is nearest to `p`.
+fn nearest_side(ends: LinkEnds, start: bool, node: Pos, p: Pos) -> (Pos, Side) {
     sides(node.0, node.1)
         .into_iter()
+        .filter(|&(_, side)| allowed(ends, side, start))
         .min_by(|a, b| distance2(a.0, p).total_cmp(&distance2(b.0, p)))
         .unwrap_or((node, Side::Top))
 }
 
 /// Where a requires-link meets its two concepts: the middles of the two
-/// sides, one on the prerequisite at `from` and one on the dependent at `to`
-/// (top-left corners), that lie closest together. The second is the arrow
-/// tip.
-fn anchors(from: Pos, to: Pos) -> ((Pos, Side), (Pos, Side)) {
+/// allowed sides, one on the prerequisite at `from` and one on the dependent
+/// at `to` (top-left corners), that lie closest together. The second is the
+/// arrow tip.
+fn anchors(ends: LinkEnds, from: Pos, to: Pos) -> ((Pos, Side), (Pos, Side)) {
     sides(from.0, from.1)
         .into_iter()
-        .map(|a| (a, nearest_side(to, a.0)))
+        .filter(|&(_, side)| allowed(ends, side, true))
+        .map(|a| (a, nearest_side(ends, false, to, a.0)))
         .min_by(|a, b| distance2(a.0.0, a.1.0).total_cmp(&distance2(b.0.0, b.1.0)))
         .unwrap_or(((from, Side::Top), (to, Side::Top)))
 }
 
+/// How requires-links are drawn: their shape, and which sides of a concept
+/// they may use.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LinkOptions {
+    pub style: LinkStyle,
+    pub ends: LinkEnds,
+}
+
 /// The points a requires-link of the given style passes through, from the
 /// prerequisite at `from` to the dependent at `to` (top-left corners); the
-/// last point is the arrow tip. Every style joins the nearest sides.
-fn link_path(style: LinkStyle, from: Pos, to: Pos) -> Vec<Pos> {
-    let (a, b) = anchors(from, to);
-    match style {
+/// last point is the arrow tip. Every style joins the nearest allowed sides.
+fn link_path(options: LinkOptions, from: Pos, to: Pos) -> Vec<Pos> {
+    let (a, b) = anchors(options.ends, from, to);
+    match options.style {
         LinkStyle::Straight => vec![a.0, b.0],
         LinkStyle::Curved => curve(a, b),
         LinkStyle::Boxy => boxy(a, b).unwrap_or_else(|| vec![a.0, b.0]),
@@ -253,12 +274,37 @@ fn curve((a, side_a): (Pos, Side), (b, side_b): (Pos, Side)) -> Vec<Pos> {
         .collect()
 }
 
+/// How far a boxy link that leaves and enters on the same side (a "C"
+/// shape) reaches out from the concepts, in graph units.
+const LOOP: f32 = 24.;
+
 /// A link of horizontal and vertical pieces from `a` to `b`: one bend when
 /// one side is on top or bottom and the other on the left or right, two when
-/// both are alike. `None` when the sides don't face each other (the arrow
+/// both are alike and face each other (a Z), and a "C" when both are the
+/// same side. `None` when the sides face away from each other (the arrow
 /// would have to turn back on itself); the caller then draws a straight line.
 fn boxy((a, side_a): (Pos, Side), (b, side_b): (Pos, Side)) -> Option<Vec<Pos>> {
     let (out_a, out_b) = (side_a.outward(), side_b.outward());
+    if side_a == side_b {
+        let bends = if side_a.is_vertical() {
+            let edge = if out_a.1 < 0. {
+                a.1.min(b.1)
+            } else {
+                a.1.max(b.1)
+            };
+            let y = edge + out_a.1 * LOOP;
+            vec![(a.0, y), (b.0, y)]
+        } else {
+            let edge = if out_a.0 < 0. {
+                a.0.min(b.0)
+            } else {
+                a.0.max(b.0)
+            };
+            let x = edge + out_a.0 * LOOP;
+            vec![(x, a.1), (x, b.1)]
+        };
+        return Some(tidy(a, bends, b));
+    }
     // `b` must lie beyond `a`'s side, and `a` beyond `b`'s.
     let ahead = (b.0 - a.0) * out_a.0 + (b.1 - a.1) * out_a.1;
     let behind = (a.0 - b.0) * out_b.0 + (a.1 - b.1) * out_b.1;
@@ -277,8 +323,13 @@ fn boxy((a, side_a): (Pos, Side), (b, side_b): (Pos, Side)) -> Option<Vec<Pos>> 
         (true, false) => vec![(a.0, b.1)],
         (false, true) => vec![(b.0, a.1)],
     };
-    // When the two concepts line up, the bends fall on the straight line
-    // between the ends and add nothing: leave them out.
+    Some(tidy(a, bends, b))
+}
+
+/// The path from `a` through `bends` to `b`. When the two concepts line up,
+/// bends fall on the straight line between their neighbours and add nothing:
+/// they are left out.
+fn tidy(a: Pos, bends: Vec<Pos>, b: Pos) -> Vec<Pos> {
     let points: Vec<Pos> = [a].into_iter().chain(bends).chain([b]).collect();
     let mut path = vec![a];
     for pair in points.windows(2).skip(1) {
@@ -293,7 +344,7 @@ fn boxy((a, side_a): (Pos, Side), (b, side_b): (Pos, Side)) -> Option<Vec<Pos>> 
         }
     }
     path.push(b);
-    Some(path)
+    path
 }
 
 /// Splits a path into the line to stroke and the arrowhead: the points up to
@@ -344,6 +395,17 @@ pub fn handle_at(node: &Node, (x, y): Pos, zoom: f32) -> Option<EdgeKind> {
     }
 }
 
+/// The link a drag that starts on the body of a concept makes, from the
+/// modifier keys held: Alt makes a requires-link, Alt and Shift a related
+/// link, and without Alt the drag moves the concept as usual.
+pub fn link_gesture(alt: bool, shift: bool) -> Option<EdgeKind> {
+    match (alt, shift) {
+        (false, _) => None,
+        (true, false) => Some(EdgeKind::Requires),
+        (true, true) => Some(EdgeKind::Related),
+    }
+}
+
 /// Distance from `p` to the line segment from `a` to `b`.
 fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -359,7 +421,7 @@ fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
 /// The link under a graph-space point: within a few pixels of its line.
 /// Later links win, as they paint on top. Call after [`hit_test`]: nodes
 /// paint over links.
-pub fn hit_link(graph: &MapGraph, style: LinkStyle, at: Pos, zoom: f32) -> Option<Uuid> {
+pub fn hit_link(graph: &MapGraph, options: LinkOptions, at: Pos, zoom: f32) -> Option<Uuid> {
     let reach = LINK_GRAB / zoom;
     graph
         .edges()
@@ -372,7 +434,7 @@ pub fn hit_link(graph: &MapGraph, style: LinkStyle, at: Pos, zoom: f32) -> Optio
             let path = if edge.kind == EdgeKind::Related {
                 vec![node_center(a.x, a.y), node_center(b.x, b.y)]
             } else {
-                link_path(style, (a.x, a.y), (b.x, b.y))
+                link_path(options, (a.x, a.y), (b.x, b.y))
             };
             path.windows(2)
                 .any(|w| distance_to_segment(at, w[0], w[1]) <= reach)
@@ -489,7 +551,7 @@ pub struct Scene {
     /// Index of the concept being renamed, whose title isn't painted.
     editing: Option<usize>,
     /// How requires-links are drawn.
-    style: LinkStyle,
+    options: LinkOptions,
     colors: Colors,
 }
 
@@ -498,7 +560,7 @@ impl Scene {
         graph: &MapGraph,
         viewport: Viewport,
         marks: &Marks<'_>,
-        style: LinkStyle,
+        options: LinkOptions,
         colors: Colors,
     ) -> Self {
         let index: HashMap<Uuid, usize> = graph
@@ -570,7 +632,7 @@ impl Scene {
             link,
             selection_box: marks.selection_box,
             editing: find(marks.renaming),
-            style,
+            options,
             colors,
         }
     }
@@ -668,7 +730,7 @@ impl Scene {
                 let ends = (node_center(ax, ay), node_center(bx, by));
                 self.paint_dashed(origin, ends, color, width, window);
             } else {
-                let path = link_path(self.style, (ax, ay), (bx, by));
+                let path = link_path(self.options, (ax, ay), (bx, by));
                 self.paint_link(origin, &path, color, width, window);
             }
         }
@@ -830,14 +892,19 @@ impl Scene {
                     }
                     _ => link.to,
                 };
-                let ends = (related_handle_center(from.0, from.1), end);
-                self.paint_dashed(origin, ends, color, 2., window);
+                // From the side of the concept nearest to where it is going.
+                let start = nearest_side(LinkEnds::Anywhere, true, from, end).0;
+                self.paint_dashed(origin, (start, end), color, 2., window);
             } else {
                 // Over an allowed target it shows the link as it will be
-                // drawn; otherwise it follows the pointer from the handle.
+                // drawn; otherwise it follows the pointer, in a straight
+                // line from the side of the concept nearest to it.
                 let path = match link.target {
-                    Some((target, true)) => link_path(self.style, from, self.positions[target]),
-                    _ => vec![handle_center(from.0, from.1), link.to],
+                    Some((target, true)) => link_path(self.options, from, self.positions[target]),
+                    _ => vec![
+                        nearest_side(self.options.ends, true, from, link.to).0,
+                        link.to,
+                    ],
                 };
                 self.paint_link(origin, &path, color, 2., window);
             }
@@ -880,9 +947,10 @@ mod tests {
     // Not `use super::*`: that would bring in gpui's own `test` macro (through
     // `gpui_kit::*`), which then takes the place of `#[test]`.
     use super::{
-        FADE_FLOOR, FADE_FULL_AT, LinkStyle, NODE_H, NODE_W, Pos, Side, anchors, fade, link_path,
-        split_arrow,
+        FADE_FLOOR, FADE_FULL_AT, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H, NODE_W, Pos,
+        Side, anchors, fade, link_gesture, link_path, split_arrow,
     };
+    use nella_core::model::EdgeKind;
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6
@@ -925,9 +993,16 @@ mod tests {
         near(a.0, b.0) && near(a.1, b.1)
     }
 
+    fn options(style: LinkStyle) -> LinkOptions {
+        LinkOptions {
+            style,
+            ends: LinkEnds::Anywhere,
+        }
+    }
+
     #[test]
     fn a_dependent_straight_below_is_joined_bottom_to_top() {
-        let ((from, side), (to, other)) = anchors((0., 0.), (0., 100.));
+        let ((from, side), (to, other)) = anchors(LinkEnds::Anywhere, (0., 0.), (0., 100.));
         assert!(same(from, (NODE_W / 2., NODE_H)));
         assert!(same(to, (NODE_W / 2., 100.)));
         assert_eq!((side, other), (Side::Bottom, Side::Top));
@@ -935,7 +1010,7 @@ mod tests {
 
     #[test]
     fn a_dependent_straight_above_is_joined_top_to_bottom() {
-        let ((from, side), (to, other)) = anchors((0., 0.), (0., -100.));
+        let ((from, side), (to, other)) = anchors(LinkEnds::Anywhere, (0., 0.), (0., -100.));
         assert!(same(from, (NODE_W / 2., 0.)));
         assert!(same(to, (NODE_W / 2., -100. + NODE_H)));
         assert_eq!((side, other), (Side::Top, Side::Bottom));
@@ -944,7 +1019,7 @@ mod tests {
     #[test]
     fn a_dependent_beside_is_joined_right_to_left() {
         // A little lower, too: the sides still lie closest together.
-        let ((from, side), (to, other)) = anchors((0., 0.), (200., 40.));
+        let ((from, side), (to, other)) = anchors(LinkEnds::Anywhere, (0., 0.), (200., 40.));
         assert!(same(from, (NODE_W, NODE_H / 2.)));
         assert!(same(to, (200., 40. + NODE_H / 2.)));
         assert_eq!((side, other), (Side::Right, Side::Left));
@@ -960,8 +1035,8 @@ mod tests {
                 (-250., 90.),
                 (90., 70.),
             ] {
-                let ((start, _), (tip, _)) = anchors((0., 0.), to);
-                let path = link_path(style, (0., 0.), to);
+                let ((start, _), (tip, _)) = anchors(LinkEnds::Anywhere, (0., 0.), to);
+                let path = link_path(options(style), (0., 0.), to);
                 assert!(same(path[0], start), "{style:?} to {to:?}");
                 assert!(same(*path.last().unwrap(), tip), "{style:?} to {to:?}");
             }
@@ -977,7 +1052,7 @@ mod tests {
             (-250., 90.),
             (90., 70.),
         ] {
-            let path = link_path(LinkStyle::Boxy, (0., 0.), to);
+            let path = link_path(options(LinkStyle::Boxy), (0., 0.), to);
             for w in path.windows(2) {
                 assert!(
                     near(w[0].0, w[1].0) || near(w[0].1, w[1].1),
@@ -990,7 +1065,7 @@ mod tests {
     #[test]
     fn a_boxy_link_below_and_aside_bends_twice_halfway() {
         // Bottom to top, 30 across: down to the middle, across, down.
-        let path = link_path(LinkStyle::Boxy, (0., 0.), (30., 100.));
+        let path = link_path(options(LinkStyle::Boxy), (0., 0.), (30., 100.));
         assert_eq!(path.len(), 4);
         let middle = (NODE_H + 100.) / 2.;
         assert!(same(path[1], (NODE_W / 2., middle)));
@@ -999,7 +1074,7 @@ mod tests {
 
     #[test]
     fn a_boxy_link_between_concepts_that_line_up_is_one_straight_piece() {
-        let path = link_path(LinkStyle::Boxy, (0., 0.), (0., 100.));
+        let path = link_path(options(LinkStyle::Boxy), (0., 0.), (0., 100.));
         assert_eq!(path.len(), 2);
     }
 
@@ -1015,5 +1090,55 @@ mod tests {
         assert!(same(*line.last().unwrap(), (50. - super::ARROW, 50.)));
         // A path with no length has no arrow.
         assert!(split_arrow(&[(5., 5.), (5., 5.)]).is_none());
+    }
+
+    #[test]
+    fn top_and_bottom_only_never_uses_a_side() {
+        // Beside, a little lower: with any side it is right to left.
+        let ((from, side), (to, other)) = anchors(LinkEnds::TopBottom, (0., 0.), (200., 40.));
+        assert_eq!((side, other), (Side::Bottom, Side::Top));
+        assert!(same(from, (NODE_W / 2., NODE_H)));
+        assert!(same(to, (200. + NODE_W / 2., 40.)));
+    }
+
+    #[test]
+    fn sides_only_never_uses_the_top_or_bottom() {
+        let ((from, side), (to, other)) = anchors(LinkEnds::Sides, (0., 0.), (0., 100.));
+        assert_eq!((side, other), (Side::Left, Side::Left));
+        assert!(same(from, (0., NODE_H / 2.)));
+        assert!(same(to, (0., 100. + NODE_H / 2.)));
+    }
+
+    #[test]
+    fn bottom_to_top_always_leaves_the_bottom_and_enters_the_top() {
+        for to in [(0., 100.), (0., -100.), (200., 40.), (-250., 90.)] {
+            let ((_, side), (_, other)) = anchors(LinkEnds::BottomToTop, (0., 0.), to);
+            assert_eq!((side, other), (Side::Bottom, Side::Top), "to {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_boxy_link_on_the_same_side_goes_round_in_a_c() {
+        let path = link_path(
+            LinkOptions {
+                style: LinkStyle::Boxy,
+                ends: LinkEnds::Sides,
+            },
+            (0., 0.),
+            (0., 100.),
+        );
+        assert_eq!(path.len(), 4);
+        assert!(same(path[1], (-LOOP, NODE_H / 2.)));
+        assert!(same(path[2], (-LOOP, 100. + NODE_H / 2.)));
+        // The arrow comes in from the left, into the left side.
+        assert!(same(path[3], (0., 100. + NODE_H / 2.)));
+    }
+
+    #[test]
+    fn alt_drags_a_link_from_a_concept_and_alt_shift_a_related_one() {
+        assert_eq!(link_gesture(false, false), None);
+        assert_eq!(link_gesture(false, true), None);
+        assert_eq!(link_gesture(true, false), Some(EdgeKind::Requires));
+        assert_eq!(link_gesture(true, true), Some(EdgeKind::Related));
     }
 }

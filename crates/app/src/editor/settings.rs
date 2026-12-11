@@ -17,7 +17,8 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 use nella_core::schedule::Scheduler;
 use nella_core::settings::{
-    LinkStyle, MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT, ThemeChoice,
+    LinkEnds, LinkStyle, MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT,
+    ThemeChoice,
 };
 
 use super::{Editor, report};
@@ -39,6 +40,8 @@ struct Fields {
     theme: Rc<Cell<ThemeChoice>>,
     /// The chosen link style, kept like `allow_paste`.
     link_style: Rc<Cell<LinkStyle>>,
+    /// The chosen link ends, kept like `allow_paste`.
+    link_ends: Rc<Cell<LinkEnds>>,
 }
 
 /// The themes in the order the dialog lists them, with their labels.
@@ -55,6 +58,14 @@ const LINK_STYLES: [(LinkStyle, &str); 3] = [
     (LinkStyle::Straight, "Straight"),
     (LinkStyle::Curved, "Curved"),
     (LinkStyle::Boxy, "Boxy"),
+];
+
+/// The choices of where links meet a concept, with their labels.
+const LINK_ENDS: [(LinkEnds, &str); 4] = [
+    (LinkEnds::Anywhere, "Any side (the nearest)"),
+    (LinkEnds::TopBottom, "Top and bottom only"),
+    (LinkEnds::Sides, "Left and right only"),
+    (LinkEnds::BottomToTop, "Always bottom to top"),
 ];
 
 /// Environment variable with the Gemini API key: used when Settings has none.
@@ -154,6 +165,7 @@ impl Editor {
         settings.set_retention_percent(retention);
         settings.set_theme(fields.theme.get());
         settings.set_link_style(fields.link_style.get());
+        settings.set_link_ends(fields.link_ends.get());
         if let Err(e) = settings.save(path) {
             report(window, cx, format!("Couldn't save the settings: {e}"));
             return false;
@@ -219,6 +231,7 @@ impl Editor {
             allow_paste: Rc::new(Cell::new(self.settings.allow_paste())),
             theme: Rc::new(Cell::new(self.settings.theme())),
             link_style: Rc::new(Cell::new(self.settings.link_style())),
+            link_ends: Rc::new(Cell::new(self.settings.link_ends())),
         };
         // Enter in any field does the same as the Save button.
         for field in [&fields.key, &fields.model, &fields.timer, &fields.retention] {
@@ -255,6 +268,7 @@ impl Editor {
             let paste_state = fields.allow_paste.clone();
             let theme_state = fields.theme.clone();
             let link_state = fields.link_style.clone();
+            let ends_state = fields.link_ends.clone();
             dialog
                 .title("Settings")
                 .w(px(520.))
@@ -298,6 +312,27 @@ impl Editor {
                                     }
                                 }),
                         )
+                        .child(
+                            RadioGroup::vertical("link-ends")
+                                .children(LINK_ENDS.map(|(_, label)| label))
+                                .selected_index(
+                                    LINK_ENDS
+                                        .iter()
+                                        .position(|(ends, _)| *ends == ends_state.get()),
+                                )
+                                .on_click({
+                                    let ends_state = ends_state.clone();
+                                    move |ix, window, _| {
+                                        ends_state.set(LINK_ENDS[*ix].0);
+                                        // The dialog is rebuilt on a redraw.
+                                        window.refresh();
+                                    }
+                                }),
+                        )
+                        .child(note(
+                            "The shape of a link, and which sides of a concept it may use."
+                                .to_string(),
+                        ))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)

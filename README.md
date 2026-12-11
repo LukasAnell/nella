@@ -29,14 +29,15 @@ Maps are saved automatically to `~/.local/share/nella/nella.db`.
 A map is a set of concepts joined by links.
 A link points from a prerequisite to the concept that needs it; cycles are not allowed.
 A **related** link (dashed, no arrow) joins two concepts that are easy to mix up; it never locks anything.
-Drag from the grey dot on a concept's right side onto the other concept.
+Drag from the grey dot on a concept's right side onto the other concept, or hold Alt and Shift and drag from anywhere on a concept.
+You can drop a link anywhere on the other concept.
 Two concepts have at most one link between them, of either kind.
 
 | Action      | How                                                |
 | ----------- | -------------------------------------------------- |
 | Add concept | Double-click empty canvas                          |
 | Rename      | Double-click a concept                             |
-| Link        | Drag from the dot under a concept onto another     |
+| Link        | Drag from the dot under a concept onto another, or hold Alt and drag from anywhere on a concept |
 | Select      | Click; Shift+click or Shift+drag to select several |
 | Move        | Drag a concept or the selection                    |
 | Pan / zoom  | Drag empty canvas / mouse wheel                    |
@@ -47,7 +48,9 @@ Two concepts have at most one link between them, of either kind.
 Shortcuts work when the canvas has focus.
 The header has buttons for **Auto-layout** and **Export**; the sidebar has **New map**, **Import…** and, at the bottom, **Settings…**.
 
-Under **Settings…**, **Theme** picks how nella looks: plain **Light** or **Dark**, **Follow the system** (light or dark with your desktop's setting), or one of two palettes, **Night Market** and **Tsukimi**.
+Under **Settings…**, **Links** picks how a prerequisite link is drawn: **Straight**, **Curved** or **Boxy** (right angles), and which sides of a concept it may use: the nearest of any, top and bottom only, left and right only, or always out of the bottom and into the top.
+
+Also under **Settings…**, **Theme** picks how nella looks: plain **Light** or **Dark**, **Follow the system** (light or dark with your desktop's setting), or one of two palettes, **Night Market** and **Tsukimi**.
 It is applied when you save.
 
 Select one concept and a panel opens on the right.

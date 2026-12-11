@@ -46,6 +46,22 @@ pub enum LinkStyle {
     Boxy,
 }
 
+/// Which sides of a concept a requires-link may start and end on. Of the
+/// sides allowed, a link uses the two that lie closest together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkEnds {
+    /// Any of the four sides.
+    #[default]
+    Anywhere,
+    /// The top and the bottom only.
+    TopBottom,
+    /// The left and the right only.
+    Sides,
+    /// Always out of the prerequisite's bottom and into the dependent's top.
+    BottomToTop,
+}
+
 /// Settings as stored. A field missing from the file reads as "not set", and
 /// a field this version doesn't know is dropped on the next save.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +80,8 @@ pub struct Settings {
     theme: ThemeChoice,
     /// How requires-links are drawn; straight until changed.
     link_style: LinkStyle,
+    /// Which sides requires-links may use; any until changed.
+    link_ends: LinkEnds,
 }
 
 /// The longest review timer the settings accept, in minutes.
@@ -199,6 +217,14 @@ impl Settings {
         self.link_style = link_style;
     }
 
+    pub fn link_ends(&self) -> LinkEnds {
+        self.link_ends
+    }
+
+    pub fn set_link_ends(&mut self, link_ends: LinkEnds) {
+        self.link_ends = link_ends;
+    }
+
     /// Reads the settings file. A file that doesn't exist yet gives the
     /// defaults (nothing set).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
@@ -263,6 +289,7 @@ impl fmt::Debug for Settings {
             .field("retention_percent", &self.retention_percent())
             .field("theme", &self.theme())
             .field("link_style", &self.link_style())
+            .field("link_ends", &self.link_ends())
             .finish()
     }
 }
@@ -514,6 +541,34 @@ mod tests {
             let text = fs::read_to_string(dir.file()).unwrap();
             assert!(
                 text.contains(&format!(r#""link_style": "{name}""#)),
+                "{name}"
+            );
+            assert_eq!(Settings::load(dir.file()).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn links_may_use_any_side_until_set() {
+        assert_eq!(Settings::default().link_ends(), LinkEnds::Anywhere);
+        let old: Settings = serde_json::from_str(r#"{"link_style": "boxy"}"#).unwrap();
+        assert_eq!(old.link_ends(), LinkEnds::Anywhere);
+    }
+
+    #[test]
+    fn the_link_ends_are_saved_and_loaded_by_name() {
+        let dir = TempDir::new();
+        for (ends, name) in [
+            (LinkEnds::Anywhere, "anywhere"),
+            (LinkEnds::TopBottom, "top_bottom"),
+            (LinkEnds::Sides, "sides"),
+            (LinkEnds::BottomToTop, "bottom_to_top"),
+        ] {
+            let mut s = filled();
+            s.set_link_ends(ends);
+            s.save(dir.file()).unwrap();
+            let text = fs::read_to_string(dir.file()).unwrap();
+            assert!(
+                text.contains(&format!(r#""link_ends": "{name}""#)),
                 "{name}"
             );
             assert_eq!(Settings::load(dir.file()).unwrap(), s);
