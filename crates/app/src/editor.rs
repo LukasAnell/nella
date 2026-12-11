@@ -1037,11 +1037,15 @@ impl Editor {
             self.auto_layout(arrangement, window, cx);
             return;
         }
-        open.history.batch(&mut open.graph, |history, graph| {
-            for (&id, &(x, y)) in shape.nodes.iter().zip(&positions) {
-                history.move_node(graph, id, x, y);
-            }
-        });
+        // One step and one pass over the map (a `move_node` per concept looks
+        // each up by scanning: about 300 ms for 14,800 concepts).
+        let places: Vec<(Uuid, f32, f32)> = shape
+            .nodes
+            .iter()
+            .zip(&positions)
+            .map(|(&id, &(x, y))| (id, x, y))
+            .collect();
+        open.history.move_nodes(&mut open.graph, &places);
         open.viewport = Viewport::default();
         self.save_open(window, cx);
         cx.notify();

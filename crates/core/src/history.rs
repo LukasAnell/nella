@@ -6,7 +6,7 @@
 //! without going through the history) is refused: the map is left as it was
 //! and the history is cleared.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use uuid::Uuid;
@@ -34,6 +34,8 @@ enum Edit {
         from: Pos,
         to: Pos,
     },
+    /// Many nodes moved at once (an auto-layout): `(id, from, to)` for each.
+    MoveNodes(Vec<(Uuid, Pos, Pos)>),
     RenameNode {
         id: Uuid,
         old: String,
@@ -395,6 +397,33 @@ impl History {
         self.record_move(graph, id, from)
     }
 
+    /// Moves many nodes at once, e.g. to the places an auto-layout worked
+    /// out: `places` is `(id, x, y)` for each, every node at most once. One
+    /// step to undo (one edit, not one per node), and one pass over the map
+    /// (calling [`move_node`](Self::move_node) for each node looks every one
+    /// up by scanning, which is quadratic for a whole map). Nodes already in
+    /// place are left out. Returns `false`, changing nothing, if a node is
+    /// not in the map.
+    pub fn move_nodes(&mut self, graph: &mut MapGraph, places: &[(Uuid, f32, f32)]) -> bool {
+        let now_at: HashMap<Uuid, Pos> = graph.nodes().iter().map(|n| (n.id, (n.x, n.y))).collect();
+        let mut moves = Vec::new();
+        for &(id, x, y) in places {
+            let Some(&from) = now_at.get(&id) else {
+                return false;
+            };
+            if from != (x, y) {
+                moves.push((id, from, (x, y)));
+            }
+        }
+        if moves.is_empty() {
+            return true;
+        }
+        let to: Vec<(Uuid, Pos)> = moves.iter().map(|&(id, _, to)| (id, to)).collect();
+        graph.move_nodes(&to);
+        self.record(Edit::MoveNodes(moves));
+        true
+    }
+
     /// For drags: the UI moves the node with [`MapGraph::move_node`] while
     /// dragging, then calls this on release with where the drag started.
     /// Records one step from `from` to where the node is now (nothing if it
@@ -665,6 +694,14 @@ fn apply(graph: &mut MapGraph, edit: &Edit, forward: bool) -> Result<(), UndoErr
             let (x, y) = if forward { *to } else { *from };
             found(graph.move_node(*id, x, y), *id)
         }
+        Edit::MoveNodes(moves) => {
+            let places: Vec<(Uuid, Pos)> = moves
+                .iter()
+                .map(|&(id, from, to)| (id, if forward { to } else { from }))
+                .collect();
+            // Never empty: `History::move_nodes` records nothing for no moves.
+            found(graph.move_nodes(&places), moves[0].0)
+        }
         Edit::RenameNode { id, old, new } => found(graph.rename_node(*id, pick(old, new)), *id),
         Edit::SetNotes { id, old, new } => found(graph.set_notes(*id, pick(old, new)), *id),
         Edit::SetReference { id, old, new } => found(graph.set_reference(*id, pick(old, new)), *id),
@@ -810,6 +847,33 @@ mod tests {
     }
 
     #[test]
+    fn move_nodes_refuses_a_missing_node_and_changes_nothing() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let before = g.without_updated();
+        let missing = Uuid::now_v7();
+        let places = [(ids[0], 5., 5.), (missing, 1., 1.)];
+        assert!(!h.move_nodes(&mut g, &places));
+        assert_eq!(g.without_updated(), before);
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn move_nodes_records_no_step_when_nothing_moves() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        let places: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let n = g.node(id).unwrap();
+                (id, n.x, n.y)
+            })
+            .collect();
+        assert!(h.move_nodes(&mut g, &places));
+        assert!(!h.can_undo());
+    }
+
+    #[test]
     fn every_edit_undoes_and_redoes() {
         round_trip("rename map", |h, g, _| h.rename_map(g, "Renamed"));
         round_trip("add node", |h, g, _| {
@@ -896,6 +960,14 @@ mod tests {
         );
         round_trip("move node", |h, g, ids| {
             assert!(h.move_node(g, ids[0], 10., 20.));
+        });
+        round_trip("move many nodes", |h, g, ids| {
+            let places: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, 100. + i as f32, 200. - i as f32))
+                .collect();
+            assert!(h.move_nodes(g, &places));
         });
         round_trip("drag", |h, g, ids| {
             let start = g.node(ids[0]).map(|n| (n.x, n.y)).unwrap();

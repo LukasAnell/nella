@@ -434,6 +434,36 @@ impl MapGraph {
         self.edit_node(id, |n| (n.x, n.y) = (x, y))
     }
 
+    /// Moves many nodes at once, each to its place, in one pass over the
+    /// map (calling [`move_node`](Self::move_node) for each would look every
+    /// node up by scanning, which is quadratic for a whole map). If any ID is
+    /// not in the map, returns `false` and moves nothing.
+    pub fn move_nodes(&mut self, moves: &[(Uuid, (f32, f32))]) -> bool {
+        let slot: HashMap<Uuid, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+        let Some(slots) = moves
+            .iter()
+            .map(|(id, _)| slot.get(id).copied())
+            .collect::<Option<Vec<usize>>>()
+        else {
+            return false;
+        };
+        let now = now_millis();
+        for (&i, &(_, (x, y))) in slots.iter().zip(moves) {
+            let node = &mut self.nodes[i];
+            (node.x, node.y) = (x, y);
+            node.updated = now;
+        }
+        if !moves.is_empty() {
+            self.map.updated = now;
+        }
+        true
+    }
+
     fn edit_node(&mut self, id: Uuid, edit: impl FnOnce(&mut Node)) -> bool {
         let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
             return false;
