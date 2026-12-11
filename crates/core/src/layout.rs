@@ -51,11 +51,33 @@ impl fmt::Display for LayoutError {
 impl std::error::Error for LayoutError {}
 
 const SWEEPS: usize = 8;
+/// Columns of the grid of unlinked nodes when it sits beside the tree.
 const GRID_COLUMNS: usize = 2;
+/// Up to this many unlinked nodes sit beside the tree in a narrow grid; more
+/// go in a wide grid below it, or the map would be hundreds of rows tall.
+const BESIDE_LIMIT: usize = 20;
+/// A layer (or the grid below the tree) never wraps narrower than this many
+/// nodes, so small maps keep their layers on one row.
+const MIN_ROW_WIDTH: usize = 20;
+
+/// How many nodes a row holds before it wraps: wide enough that all
+/// `node_count` nodes make a picture about twice as wide as it is tall, and
+/// at least `MIN_ROW_WIDTH`.
+fn row_width(node_count: usize, spacing: &Spacing) -> usize {
+    let step_x = (spacing.node_width + spacing.gap_x).max(f32::EPSILON);
+    let step_y = spacing.node_height + spacing.gap_x;
+    let wide = (node_count as f32 * step_y / step_x * 2.).sqrt().ceil() as usize;
+    wide.max(MIN_ROW_WIDTH)
+}
 
 /// Lays out `node_count` nodes. `edges` are `(prerequisite, dependent)` pairs
 /// of node indices; duplicates are allowed. Returns one position per node, in
 /// index order. Deterministic: the same input always gives the same output.
+///
+/// A layer with more nodes than `row_width` wraps into several rows (close
+/// together; the next layer starts below the last of them). Up to
+/// `BESIDE_LIMIT` unlinked nodes sit right of the tree in two columns; more
+/// make a grid below it, as wide as a row.
 pub fn layout(
     node_count: usize,
     edges: &[(usize, usize)],
@@ -89,26 +111,43 @@ pub fn layout(
     order_layers(&mut layers, &prereqs, &dependents);
 
     let step_x = spacing.node_width + spacing.gap_x;
-    let widest = layers.iter().map(Vec::len).max().unwrap_or(0);
+    let wrap = row_width(node_count, spacing);
+    let widest = layers.iter().map(Vec::len).max().unwrap_or(0).min(wrap);
     let mut positions = vec![(0., 0.); node_count];
-    for (l, layer) in layers.iter().enumerate() {
-        let indent = (widest - layer.len()) as f32 * step_x / 2.;
-        for (k, &n) in layer.iter().enumerate() {
-            positions[n] = (
-                indent + k as f32 * step_x,
-                l as f32 * (spacing.node_height + spacing.gap_y),
-            );
+    // Every layer below the last one has a node (a node on layer d has a
+    // prerequisite on layer d - 1), so no layer is empty.
+    let mut y = 0.;
+    for layer in &layers {
+        let rows = layer.len().div_ceil(wrap);
+        for (r, row) in layer.chunks(wrap).enumerate() {
+            let indent = (widest - row.len()) as f32 * step_x / 2.;
+            for (k, &n) in row.iter().enumerate() {
+                positions[n] = (indent + k as f32 * step_x, y);
+            }
+            // Rows of one wrapped layer sit closer than two layers do.
+            let gap = if r + 1 == rows {
+                spacing.gap_y
+            } else {
+                spacing.gap_x
+            };
+            y += spacing.node_height + gap;
         }
     }
-    let grid_x = if widest == 0 {
-        0.
+    // `y` is now the top of the row that would come next: below the tree.
+    let (columns, grid_x, grid_y) = if unlinked.len() <= BESIDE_LIMIT {
+        let beside = if widest == 0 {
+            0.
+        } else {
+            widest as f32 * step_x + 2. * spacing.gap_x
+        };
+        (GRID_COLUMNS, beside, 0.)
     } else {
-        widest as f32 * step_x + 2. * spacing.gap_x
+        (wrap, 0., y)
     };
     for (k, &n) in unlinked.iter().enumerate() {
         positions[n] = (
-            grid_x + (k % GRID_COLUMNS) as f32 * step_x,
-            (k / GRID_COLUMNS) as f32 * (spacing.node_height + spacing.gap_x),
+            grid_x + (k % columns) as f32 * step_x,
+            grid_y + (k / columns) as f32 * (spacing.node_height + spacing.gap_x),
         );
     }
     Ok(positions)
@@ -221,11 +260,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nodes_do_not_overlap() {
-        let s = Spacing::default();
-        let edges = sample_dag(50, 6);
-        let pos = layout(50, &edges, &s).unwrap();
+    fn assert_no_overlap(pos: &[Pos], s: &Spacing) {
         for i in 0..pos.len() {
             for j in i + 1..pos.len() {
                 let (a, b) = (pos[i], pos[j]);
@@ -236,6 +271,64 @@ mod tests {
                 assert!(!overlap, "nodes {i} and {j} overlap at {a:?} and {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn nodes_do_not_overlap() {
+        let s = Spacing::default();
+        let edges = sample_dag(50, 6);
+        let pos = layout(50, &edges, &s).unwrap();
+        assert_no_overlap(&pos, &s);
+    }
+
+    #[test]
+    fn a_wide_layer_wraps_into_rows() {
+        let s = Spacing::default();
+        // 200 roots, each with one dependent: one row of roots would be
+        // 200 nodes wide.
+        let edges: Vec<_> = (0..200).map(|i| (i, 200 + i)).collect();
+        let pos = layout(400, &edges, &s).unwrap();
+        let limit = row_width(400, &s) as f32 * (s.node_width + s.gap_x);
+        for (n, p) in pos.iter().enumerate() {
+            assert!(
+                p.0 + s.node_width <= limit,
+                "node {n} at {p:?} is too far right"
+            );
+        }
+        for &(a, b) in &edges {
+            assert!(pos[a].1 < pos[b].1, "{a} should be above {b}");
+        }
+        assert_no_overlap(&pos, &s);
+    }
+
+    #[test]
+    fn a_layer_that_fits_stays_on_one_row() {
+        let s = Spacing::default();
+        // Ten roots and one dependent of them all: no wrapping.
+        let edges: Vec<_> = (0..10).map(|i| (i, 10)).collect();
+        let pos = layout(11, &edges, &s).unwrap();
+        assert!(pos[..10].iter().all(|p| p.1 == 0.));
+        assert_eq!(pos[10].1, s.node_height + s.gap_y);
+    }
+
+    #[test]
+    fn many_unlinked_nodes_form_a_grid_below_the_tree() {
+        let s = Spacing::default();
+        let n = 3 + 100; // a chain of three and 100 unlinked nodes
+        let pos = layout(n, &[(0, 1), (1, 2)], &s).unwrap();
+        let tree_bottom = pos[2].1 + s.node_height;
+        let limit = row_width(n, &s) as f32 * (s.node_width + s.gap_x);
+        for (k, p) in pos.iter().enumerate().skip(3) {
+            assert!(
+                p.1 > tree_bottom,
+                "unlinked node {k} at {p:?} is not below the tree"
+            );
+            assert!(
+                p.0 + s.node_width <= limit,
+                "unlinked node {k} at {p:?} is too far right"
+            );
+        }
+        assert_no_overlap(&pos, &s);
     }
 
     #[test]
