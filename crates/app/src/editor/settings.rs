@@ -17,9 +17,10 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 use nella_core::schedule::Scheduler;
 use nella_core::settings::{
-    LinkEnds, LinkStyle, MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES, MIN_RETENTION_PERCENT,
-    ThemeChoice,
+    LinkEnds, LinkStyle, MAX_NEW_PER_SESSION, MAX_RETENTION_PERCENT, MAX_TIMER_MINUTES,
+    MIN_RETENTION_PERCENT, ThemeChoice,
 };
+use nella_core::study::DEFAULT_NEW_PER_SESSION;
 
 use super::{Editor, report};
 use crate::theme;
@@ -33,6 +34,8 @@ struct Fields {
     timer: Entity<InputState>,
     /// Retention in percent as typed; blank means the default (90).
     retention: Entity<InputState>,
+    /// New concepts per study session as typed; blank means the default.
+    new_per_session: Entity<InputState>,
     /// The checkbox. The dialog is rebuilt on every frame, so the state is
     /// kept here, outside the builder.
     allow_paste: Rc<Cell<bool>>,
@@ -159,12 +162,33 @@ impl Editor {
                 }
             }
         };
+        let count = fields.new_per_session.read(cx).value();
+        let count = count.trim();
+        let new_per_session = if count.is_empty() {
+            None
+        } else {
+            match count.parse::<u32>() {
+                Ok(n) if n <= MAX_NEW_PER_SESSION => Some(n),
+                _ => {
+                    report(
+                        window,
+                        cx,
+                        format!(
+                            "New concepts per study session must be a whole number from 0 to \
+                             {MAX_NEW_PER_SESSION} (empty: the default)."
+                        ),
+                    );
+                    return false;
+                }
+            }
+        };
         let mut settings = self.settings.clone();
         let (key, model) = (fields.key.read(cx).value(), fields.model.read(cx).value());
         settings.set_gemini(&key, &model);
         settings.set_allow_paste(fields.allow_paste.get());
         settings.set_review_timer_minutes(timer);
         settings.set_retention_percent(retention);
+        settings.set_new_per_session(new_per_session);
         settings.set_theme(fields.theme.get());
         settings.set_link_style(fields.link_style.get());
         settings.set_link_ends(fields.link_ends.get());
@@ -226,11 +250,22 @@ impl Editor {
                         .unwrap_or_default(),
                 )
         });
+        let new_per_session = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("Empty for {DEFAULT_NEW_PER_SESSION}"))
+                .default_value(
+                    self.settings
+                        .new_per_session()
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                )
+        });
         let fields = Fields {
             key,
             model,
             timer,
             retention,
+            new_per_session,
             allow_paste: Rc::new(Cell::new(self.settings.allow_paste())),
             theme: Rc::new(Cell::new(self.settings.theme())),
             link_style: Rc::new(Cell::new(self.settings.link_style())),
@@ -238,7 +273,13 @@ impl Editor {
             performance_overlay: Rc::new(Cell::new(self.settings.performance_overlay())),
         };
         // Enter in any field does the same as the Save button.
-        for field in [&fields.key, &fields.model, &fields.timer, &fields.retention] {
+        for field in [
+            &fields.key,
+            &fields.model,
+            &fields.timer,
+            &fields.retention,
+            &fields.new_per_session,
+        ] {
             let fields = fields.clone();
             cx.subscribe_in(
                 field,
@@ -384,6 +425,13 @@ impl Editor {
                              from {MIN_RETENTION_PERCENT} to {MAX_RETENTION_PERCENT}. Higher \
                              means more frequent reviews. Changing it moves every due date; no \
                              review is lost."
+                        )))
+                        .child(div().child("New concepts per study session"))
+                        .child(Input::new(&fields.new_per_session))
+                        .child(note(format!(
+                            "How many concepts you have never reviewed a study session takes, \
+                             from 0 to {MAX_NEW_PER_SESSION}. 0 means none; empty means the \
+                             default."
                         )))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Performance"))
                         .child(

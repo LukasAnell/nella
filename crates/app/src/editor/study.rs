@@ -22,7 +22,7 @@ use nella_core::model::now_millis;
 use nella_core::review::Rating;
 use nella_core::schedule::Card;
 use nella_core::skill_tree::Standing;
-use nella_core::study::{DEFAULT_NEW_PER_SESSION, Inputs, Item, Session, Summary};
+use nella_core::study::{Inputs, Item, Session, Summary};
 
 use super::due::span;
 use super::{Editor, OpenMap, report};
@@ -90,7 +90,7 @@ impl Editor {
         let waiting = match &open.cards {
             Some(cards) => {
                 let standings = open.standings();
-                Session::new(now, DEFAULT_NEW_PER_SESSION)
+                Session::new(now, self.settings.new_cap())
                     .queue(&inputs(open, cards, &standings), now)
                     .len()
             }
@@ -109,6 +109,7 @@ impl Editor {
 
     /// Starts a session and opens its first item.
     fn start_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cap = self.settings.new_cap();
         let Some(open) = &mut self.open else {
             return;
         };
@@ -116,7 +117,7 @@ impl Editor {
             return;
         }
         open.study = Some(Study {
-            session: Session::new(now_millis(), DEFAULT_NEW_PER_SESSION),
+            session: Session::new(now_millis(), cap),
             current: None,
             current_is_new: false,
         });

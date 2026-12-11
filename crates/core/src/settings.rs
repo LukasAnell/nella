@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::schedule::DESIRED_RETENTION;
+use crate::study::DEFAULT_NEW_PER_SESSION;
 
 /// How the app is colored. The colors themselves are the app's business;
 /// the settings only remember which one was chosen.
@@ -76,6 +77,9 @@ pub struct Settings {
     /// The chance of remembering a concept (in percent) that reviews are
     /// scheduled for; 0 means the default, `DESIRED_RETENTION`.
     retention_percent: u32,
+    /// How many concepts never reviewed a study session takes; unset means
+    /// `DEFAULT_NEW_PER_SESSION`, and 0 means none.
+    new_per_session: Option<u32>,
     /// The colors; Night Market until changed.
     theme: ThemeChoice,
     /// How requires-links are drawn; straight until changed.
@@ -94,6 +98,9 @@ pub const MAX_TIMER_MINUTES: u32 = 240;
 /// to days for little gain.
 pub const MIN_RETENTION_PERCENT: u32 = 70;
 pub const MAX_RETENTION_PERCENT: u32 = 97;
+
+/// The most new concepts per study session the settings accept.
+pub const MAX_NEW_PER_SESSION: u32 = 200;
 
 /// Why the settings file couldn't be read or written.
 #[derive(Debug)]
@@ -203,6 +210,26 @@ impl Settings {
             .map_or(DESIRED_RETENTION, |p| p as f32 / 100.)
     }
 
+    /// How many concepts never reviewed a study session takes, or `None`
+    /// for the default. 0 is a real choice: no new concepts. A hand-edited
+    /// value above [`MAX_NEW_PER_SESSION`] reads as the maximum.
+    pub fn new_per_session(&self) -> Option<u32> {
+        self.new_per_session.map(|n| n.min(MAX_NEW_PER_SESSION))
+    }
+
+    /// Sets the cap on new concepts per study session; `None` means the
+    /// default, anything above [`MAX_NEW_PER_SESSION`] is cut to it.
+    pub fn set_new_per_session(&mut self, count: Option<u32>) {
+        self.new_per_session = count.map(|n| n.min(MAX_NEW_PER_SESSION));
+    }
+
+    /// The cap a study session is started with: the setting, or
+    /// [`DEFAULT_NEW_PER_SESSION`].
+    pub fn new_cap(&self) -> usize {
+        self.new_per_session()
+            .map_or(DEFAULT_NEW_PER_SESSION, |n| n as usize)
+    }
+
     pub fn theme(&self) -> ThemeChoice {
         self.theme
     }
@@ -298,6 +325,7 @@ impl fmt::Debug for Settings {
             .field("allow_paste", &self.allow_paste())
             .field("review_timer_minutes", &self.review_timer_minutes())
             .field("retention_percent", &self.retention_percent())
+            .field("new_per_session", &self.new_per_session())
             .field("theme", &self.theme())
             .field("link_style", &self.link_style())
             .field("link_ends", &self.link_ends())
@@ -498,6 +526,42 @@ mod tests {
         s.save(dir.file()).unwrap();
         let loaded = Settings::load(dir.file()).unwrap();
         assert_eq!(loaded.retention_percent(), Some(80));
+        assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn new_concepts_per_session_default_until_set_and_zero_is_a_choice() {
+        let mut s = Settings::default();
+        assert_eq!(s.new_per_session(), None);
+        assert_eq!(s.new_cap(), DEFAULT_NEW_PER_SESSION);
+        s.set_new_per_session(Some(25));
+        assert_eq!(s.new_per_session(), Some(25));
+        assert_eq!(s.new_cap(), 25);
+        // 0 means no new concepts, not "the default".
+        s.set_new_per_session(Some(0));
+        assert_eq!(s.new_per_session(), Some(0));
+        assert_eq!(s.new_cap(), 0);
+        s.set_new_per_session(Some(MAX_NEW_PER_SESSION + 1));
+        assert_eq!(s.new_per_session(), Some(MAX_NEW_PER_SESSION));
+        s.set_new_per_session(None);
+        assert_eq!(s.new_per_session(), None);
+
+        // A file from before the setting existed reads as the default; a
+        // hand-edited value above the maximum reads as the maximum.
+        let old: Settings = serde_json::from_str(r#"{"gemini_model": "m"}"#).unwrap();
+        assert_eq!(old.new_per_session(), None);
+        let edited: Settings = serde_json::from_str(r#"{"new_per_session": 99999}"#).unwrap();
+        assert_eq!(edited.new_per_session(), Some(MAX_NEW_PER_SESSION));
+    }
+
+    #[test]
+    fn new_concepts_per_session_are_saved_and_loaded() {
+        let dir = TempDir::new();
+        let mut s = filled();
+        s.set_new_per_session(Some(0));
+        s.save(dir.file()).unwrap();
+        let loaded = Settings::load(dir.file()).unwrap();
+        assert_eq!(loaded.new_per_session(), Some(0));
         assert_eq!(loaded, s);
     }
 

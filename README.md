@@ -96,7 +96,7 @@ nella schedules the next review with FSRS and shows when each concept is due. **
 
 **Study (n)** in the header goes through everything that is due in a row, so you don't reopen the list after every review.
 `n` is how many items a session would take now.
-The order is: concepts that are due (most overdue first), prerequisites pulled in by a failed review, due follow-up cards, then up to 10 concepts you have never reviewed.
+The order is: concepts that are due (most overdue first), prerequisites pulled in by a failed review, due follow-up cards, then a few concepts you have never reviewed (10 by default; see Settings).
 Locked concepts are left out. After each saved review or answer the next one opens, and the queue is worked out again, so a failed review can pull a prerequisite in at once.
 **Skip** leaves the item on screen out of this session (it stays due), and **Stop session** ends it.
 Either way, what you already saved is kept.
@@ -118,6 +118,7 @@ A review with a ✗ or ⚠ pulls in the prerequisite you are least likely to rec
 - **Theme:** Follow the system, Light, Dark, Night Market or Tsukimi.
 - **Retention:** how likely you want to be to remember a concept when it comes due (70 to 97 percent, default 90).
 - **Review timer:** an optional countdown above the answer box.
+- **New concepts per study session:** how many concepts you have never reviewed a study session takes (0 to 200, default 10; 0 means none).
 - **Allow pasting into review answers:** off by default, so answers come from memory.
 - **Performance overlay:** off by default. A box in the top right corner of the map with the frame time, how many concepts and links are drawn out of the total, the zoom, and the database file with its schema step. It updates only while the map is redrawing (panning, zooming, dragging).
 
