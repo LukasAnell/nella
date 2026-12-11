@@ -1309,9 +1309,9 @@ impl Editor {
         cx.notify();
     }
 
-    /// The header's Colour menu: sets (or with `None` clears) the colour
+    /// The header's Color menu: sets (or with `None` clears) the color
     /// label of every selected concept, as one undo step.
-    fn set_colour(&mut self, tint: Option<Tint>, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_color(&mut self, tint: Option<Tint>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
         };
@@ -1436,7 +1436,7 @@ impl Editor {
         let menu_editor = editor.clone();
         let export_editor = editor.clone();
         let link_editor = editor.clone();
-        let colour_editor = editor.clone();
+        let color_editor = editor.clone();
         let nothing_selected = open.selected.nodes.is_empty();
         // The two selected concepts, in map order, for the Link menu.
         let pair: Vec<(Uuid, String)> = if open.selected.nodes.len() == 2 {
@@ -1527,9 +1527,9 @@ impl Editor {
                             }),
                     )
                     .child(
-                        Button::new("colour")
+                        Button::new("color")
                             .ghost()
-                            .label("Colour")
+                            .label("Color")
                             .disabled(nothing_selected)
                             .dropdown_menu(move |menu, _, _| {
                                 let item = |tint: Option<Tint>| {
@@ -1542,14 +1542,12 @@ impl Editor {
                                                 .map(|c| c.to_uppercase().chain(chars).collect())
                                                 .unwrap_or_default()
                                         }
-                                        None => "No colour".to_string(),
+                                        None => "No color".to_string(),
                                     };
-                                    let editor = colour_editor.clone();
+                                    let editor = color_editor.clone();
                                     PopupMenuItem::new(label).on_click(move |_, window, cx| {
                                         editor
-                                            .update(cx, |this, cx| {
-                                                this.set_colour(tint, window, cx)
-                                            })
+                                            .update(cx, |this, cx| this.set_color(tint, window, cx))
                                             .ok();
                                     })
                                 };

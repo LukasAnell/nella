@@ -55,7 +55,7 @@ enum Edit {
         old: bool,
         new: bool,
     },
-    /// The colour label was set, changed or cleared.
+    /// The color label was set, changed or cleared.
     SetColor {
         id: Uuid,
         old: Option<Tint>,
@@ -257,7 +257,7 @@ impl History {
         true
     }
 
-    /// Sets or clears the node's colour label as one step (it ends any typing
+    /// Sets or clears the node's color label as one step (it ends any typing
     /// run). Returns `false` if the map has no such node.
     pub fn set_color(&mut self, graph: &mut MapGraph, id: Uuid, color: Option<Tint>) -> bool {
         let Some(old) = graph.node(id).map(|n| n.color) else {
@@ -1128,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_label_undoes_and_redoes_and_a_repeat_records_nothing() {
+    fn a_color_label_undoes_and_redoes_and_a_repeat_records_nothing() {
         let (mut g, ids) = sample();
         let mut h = History::new();
         assert!(h.set_color(&mut g, ids[0], Some(Tint::Blue)));

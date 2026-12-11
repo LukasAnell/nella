@@ -119,7 +119,7 @@ CREATE INDEX card_answers_review ON card_answers(review_id);
     // `node_id` and `key_point_id`: the concept may be deleted (and the delete
     // undone) without touching the history.
     "ALTER TABLE review_marks ADD COLUMN mixed_up_with BLOB;",
-    // A concept's colour label, by name; NULL = none.
+    // A concept's color label, by name; NULL = none.
     "ALTER TABLE nodes ADD COLUMN color TEXT;",
 ];
 
@@ -207,7 +207,7 @@ impl FromSql for Tint {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         let name = value.as_str()?;
         Self::from_name(name)
-            .ok_or_else(|| FromSqlError::Other(format!("unknown colour {name:?}").into()))
+            .ok_or_else(|| FromSqlError::Other(format!("unknown color {name:?}").into()))
     }
 }
 
@@ -1213,11 +1213,11 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_label_is_saved_changed_and_cleared() {
+    fn a_color_label_is_saved_changed_and_cleared() {
         let mut store = Store::open_in_memory().unwrap();
         let mut g = sample_map();
         let (map_id, id) = (g.map().id, g.nodes()[0].id);
-        let colour = |store: &Store| {
+        let color = |store: &Store| {
             store
                 .load_map(map_id)
                 .unwrap()
@@ -1228,18 +1228,18 @@ mod tests {
         };
         g.set_color(id, Some(crate::model::Tint::Purple));
         store.save_map(&g).unwrap();
-        assert_eq!(colour(&store), Some(crate::model::Tint::Purple));
+        assert_eq!(color(&store), Some(crate::model::Tint::Purple));
         g.set_color(id, Some(crate::model::Tint::Green));
         store.save_map(&g).unwrap();
-        assert_eq!(colour(&store), Some(crate::model::Tint::Green));
+        assert_eq!(color(&store), Some(crate::model::Tint::Green));
         g.set_color(id, None);
         store.save_map(&g).unwrap();
-        assert_eq!(colour(&store), None);
+        assert_eq!(color(&store), None);
         assert_eq!(store.load_map(map_id).unwrap().unwrap(), g);
     }
 
     #[test]
-    fn an_unknown_colour_is_an_error() {
+    fn an_unknown_color_is_an_error() {
         let mut store = Store::open_in_memory().unwrap();
         let g = sample_map();
         store.save_map(&g).unwrap();

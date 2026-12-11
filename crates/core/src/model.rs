@@ -31,7 +31,7 @@ pub struct KeyPoint {
     pub updated: Millis,
 }
 
-/// A colour label for a concept, from a small fixed palette so the app can
+/// A color label for a concept, from a small fixed palette so the app can
 /// pick shades that read well in every theme. Stored and exported by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,7 +47,7 @@ pub enum Tint {
 }
 
 impl Tint {
-    /// Every colour, in the order a menu lists them.
+    /// Every color, in the order a menu lists them.
     pub const ALL: [Tint; 8] = [
         Self::Red,
         Self::Orange,
@@ -59,7 +59,7 @@ impl Tint {
         Self::Pink,
     ];
 
-    /// The colour's name, as written to the database and to export files.
+    /// The color's name, as written to the database and to export files.
     pub fn name(self) -> &'static str {
         match self {
             Self::Red => "red",
@@ -73,7 +73,7 @@ impl Tint {
         }
     }
 
-    /// The colour called `name`, if there is one.
+    /// The color called `name`, if there is one.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.name() == name)
     }
@@ -93,7 +93,7 @@ pub struct Node {
     /// A locked reference: `History` refuses to change the reference and key
     /// points, so neither a hand edit nor Generate can overwrite them.
     pub reference_locked: bool,
-    /// The concept's colour label, if it has one.
+    /// The concept's color label, if it has one.
     pub color: Option<Tint>,
     /// Top-left corner in graph space.
     pub x: f32,
@@ -327,7 +327,7 @@ impl MapGraph {
         self.edit_node(id, |n| n.reference_locked = locked)
     }
 
-    /// Sets or clears the node's colour label. Returns `false` if the map has
+    /// Sets or clears the node's color label. Returns `false` if the map has
     /// no such node.
     pub fn set_color(&mut self, id: Uuid, color: Option<Tint>) -> bool {
         self.edit_node(id, |n| n.color = color)
@@ -1192,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_label_is_set_cleared_and_copied_by_duplicate() {
+    fn a_color_label_is_set_cleared_and_copied_by_duplicate() {
         let (mut g, ids) = map_with(&["Vectors", "Matrices"]);
         assert_eq!(g.node(ids[0]).unwrap().color, None);
         assert!(g.set_color(ids[0], Some(Tint::Teal)));
@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn every_colour_is_found_again_by_its_name() {
+    fn every_color_is_found_again_by_its_name() {
         for tint in Tint::ALL {
             assert_eq!(Tint::from_name(tint.name()), Some(tint));
         }

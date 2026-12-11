@@ -517,11 +517,11 @@ pub struct Colors {
     danger: Hsla,
     warning: Hsla,
     background: Hsla,
-    /// The canvas is dark: colour labels use their lighter shades.
+    /// The canvas is dark: color labels use their lighter shades.
     dark: bool,
 }
 
-/// The colour of a concept's label band: a mid-saturation hue, lighter on a
+/// The color of a concept's label band: a mid-saturation hue, lighter on a
 /// dark canvas and darker on a light one so it stands out from the canvas
 /// and from the concept's own fill. Chosen by eye, not measured.
 pub fn tint_color(tint: Tint, dark: bool) -> Hsla {
@@ -588,7 +588,7 @@ pub struct Scene {
     states: Vec<State>,
     /// Per node, in `positions` order: has a follow-up card to clear.
     shaky: Vec<bool>,
-    /// Per node, in `positions` order: its colour label.
+    /// Per node, in `positions` order: its color label.
     tints: Vec<Option<Tint>>,
     /// Per node, in `positions` order: how strongly the title is drawn
     /// (1 = fully), from the recall estimate.
@@ -848,7 +848,7 @@ impl Scene {
                 border_style,
             ));
 
-            // A colour label is a band inside the left edge, clear of the
+            // A color label is a band inside the left edge, clear of the
             // outline (which carries the selected, locked and at-risk states).
             if let Some(tint) = self.tints[i] {
                 // 4 units in from the edge and 6 down, so it clears the
@@ -1039,12 +1039,12 @@ mod tests {
     }
 
     #[test]
-    fn every_colour_label_has_its_own_shade_in_light_and_dark() {
+    fn every_color_label_has_its_own_shade_in_light_and_dark() {
         for dark in [false, true] {
             let shades: Vec<_> = Tint::ALL.iter().map(|&t| tint_color(t, dark)).collect();
             for (i, a) in shades.iter().enumerate() {
                 for b in &shades[i + 1..] {
-                    assert!((a.h - b.h).abs() > 0.02, "two colours share a hue");
+                    assert!((a.h - b.h).abs() > 0.02, "two colors share a hue");
                 }
             }
         }

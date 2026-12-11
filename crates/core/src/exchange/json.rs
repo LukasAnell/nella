@@ -138,7 +138,7 @@ struct Concept {
     /// Missing in version 1 and 2 files.
     #[serde(default)]
     reference_locked: bool,
-    /// The colour label, by name. Missing in files before version 8.
+    /// The color label, by name. Missing in files before version 8.
     #[serde(default)]
     color: Option<Tint>,
     x: f32,
@@ -689,17 +689,17 @@ mod tests {
     }
 
     #[test]
-    fn colour_labels_survive_the_round_trip_by_name() {
+    fn color_labels_survive_the_round_trip_by_name() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["concepts"][1]["color"], "teal");
         assert_eq!(value["concepts"][0]["color"], Value::Null);
         let back = import(&export(&sample())).unwrap();
-        let colours: Vec<Option<Tint>> = back.nodes().iter().map(|n| n.color).collect();
-        assert_eq!(colours, [None, Some(Tint::Teal), None]);
+        let colors: Vec<Option<Tint>> = back.nodes().iter().map(|n| n.color).collect();
+        assert_eq!(colors, [None, Some(Tint::Teal), None]);
     }
 
     #[test]
-    fn version_7_file_is_read_without_colours() {
+    fn version_7_file_is_read_without_colors() {
         let g = import_edited(|v| {
             v["version"] = json!(7);
             for concept in v["concepts"].as_array_mut().unwrap() {
@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_colour_is_a_syntax_error() {
+    fn an_unknown_color_is_a_syntax_error() {
         let result = import_edited(|v| v["concepts"][0]["color"] = json!("beige"));
         assert!(matches!(result, Err(ImportError::Syntax(_))));
     }
