@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt;
 
 /// A node's top-left corner in graph space (unzoomed, unpanned).
@@ -83,6 +84,52 @@ pub fn layout(
     edges: &[(usize, usize)],
     spacing: &Spacing,
 ) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+
+    let step_x = spacing.node_width + spacing.gap_x;
+    let wrap = row_width(node_count, spacing);
+    let widest = layers.iter().map(Vec::len).max().unwrap_or(0).min(wrap);
+    let mut positions = vec![(0., 0.); node_count];
+    // Every layer below the last one has a node (a node on layer d has a
+    // prerequisite on layer d - 1), so no layer is empty.
+    let mut y = 0.;
+    for layer in &layers {
+        let rows = layer.len().div_ceil(wrap);
+        for (r, row) in layer.chunks(wrap).enumerate() {
+            let indent = (widest - row.len()) as f32 * step_x / 2.;
+            for (k, &n) in row.iter().enumerate() {
+                positions[n] = (indent + k as f32 * step_x, y);
+            }
+            // Rows of one wrapped layer sit closer than two layers do.
+            let gap = if r + 1 == rows {
+                spacing.gap_y
+            } else {
+                spacing.gap_x
+            };
+            y += spacing.node_height + gap;
+        }
+    }
+    // `y` is now the top of the row that would come next: below the tree.
+    let beside = if widest == 0 {
+        0.
+    } else {
+        widest as f32 * step_x + 2. * spacing.gap_x
+    };
+    place_unlinked(&mut positions, &unlinked, beside, y, wrap, spacing);
+    Ok(positions)
+}
+
+/// The nodes of a map sorted into layers, for the arrangements to place.
+struct Layers {
+    /// Layer = the length of the node's longest prerequisite chain; each
+    /// layer is ordered to keep links short. No layer is empty.
+    layers: Vec<Vec<usize>>,
+    /// Nodes with no links at all, in index order.
+    unlinked: Vec<usize>,
+}
+
+/// Checks the links, finds the layers and orders each one.
+fn layered(node_count: usize, edges: &[(usize, usize)]) -> Result<Layers, LayoutError> {
     let mut prereqs = vec![Vec::new(); node_count];
     let mut dependents = vec![Vec::new(); node_count];
     for &(from, to) in edges {
@@ -109,46 +156,180 @@ pub fn layout(
     }
 
     order_layers(&mut layers, &prereqs, &dependents);
+    Ok(Layers { layers, unlinked })
+}
 
+/// Puts the unlinked nodes in a grid: up to `BESIDE_LIMIT` in two columns
+/// starting at `beside_x` (top at 0), more in a grid `wrap` wide with its top
+/// at `below_y`.
+fn place_unlinked(
+    positions: &mut [Pos],
+    unlinked: &[usize],
+    beside_x: f32,
+    below_y: f32,
+    wrap: usize,
+    spacing: &Spacing,
+) {
     let step_x = spacing.node_width + spacing.gap_x;
-    let wrap = row_width(node_count, spacing);
-    let widest = layers.iter().map(Vec::len).max().unwrap_or(0).min(wrap);
-    let mut positions = vec![(0., 0.); node_count];
-    // Every layer below the last one has a node (a node on layer d has a
-    // prerequisite on layer d - 1), so no layer is empty.
-    let mut y = 0.;
-    for layer in &layers {
-        let rows = layer.len().div_ceil(wrap);
-        for (r, row) in layer.chunks(wrap).enumerate() {
-            let indent = (widest - row.len()) as f32 * step_x / 2.;
-            for (k, &n) in row.iter().enumerate() {
-                positions[n] = (indent + k as f32 * step_x, y);
-            }
-            // Rows of one wrapped layer sit closer than two layers do.
-            let gap = if r + 1 == rows {
-                spacing.gap_y
-            } else {
-                spacing.gap_x
-            };
-            y += spacing.node_height + gap;
-        }
-    }
-    // `y` is now the top of the row that would come next: below the tree.
     let (columns, grid_x, grid_y) = if unlinked.len() <= BESIDE_LIMIT {
-        let beside = if widest == 0 {
-            0.
-        } else {
-            widest as f32 * step_x + 2. * spacing.gap_x
-        };
-        (GRID_COLUMNS, beside, 0.)
+        (GRID_COLUMNS, beside_x, 0.)
     } else {
-        (wrap, 0., y)
+        (wrap, 0., below_y)
     };
     for (k, &n) in unlinked.iter().enumerate() {
         positions[n] = (
             grid_x + (k % columns) as f32 * step_x,
             grid_y + (k / columns) as f32 * (spacing.node_height + spacing.gap_x),
         );
+    }
+}
+
+/// The ways Auto-layout can arrange a map. All of them put prerequisites
+/// before dependents (above, below, left of, inside or earlier in reading
+/// order) and fail on a cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrangement {
+    /// Prerequisites on top, layer by layer: [`layout`].
+    TopDown,
+    /// [`Arrangement::TopDown`] upside down: the tree grows upwards.
+    BottomUp,
+    /// Prerequisites on the left; layers are columns.
+    LeftToRight,
+    /// Layers are rings; the first layer is in the middle.
+    Radial,
+    /// All concepts in reading order (prerequisites first) in a block about
+    /// twice as wide as tall, with no gaps for layers.
+    Grid,
+}
+
+impl Arrangement {
+    /// Every arrangement, in the order a menu lists them.
+    pub const ALL: [Arrangement; 5] = [
+        Arrangement::TopDown,
+        Arrangement::BottomUp,
+        Arrangement::LeftToRight,
+        Arrangement::Radial,
+        Arrangement::Grid,
+    ];
+}
+
+/// Like [`layout`], for any [`Arrangement`]. For `BottomUp` the whole picture
+/// is mirrored, so unlinked concepts end up at the bottom or the top where
+/// `TopDown` has them at the top or the bottom; for `LeftToRight` it is
+/// turned, so the unlinked ones sit below the tree.
+pub fn arrange(
+    arrangement: Arrangement,
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    match arrangement {
+        Arrangement::TopDown => layout(node_count, edges, spacing),
+        Arrangement::BottomUp => {
+            let mut positions = layout(node_count, edges, spacing)?;
+            let bottom = positions.iter().map(|p| p.1).fold(0., f32::max);
+            for p in &mut positions {
+                p.1 = bottom - p.1;
+            }
+            Ok(positions)
+        }
+        Arrangement::LeftToRight => {
+            // Lay out the turned nodes (wide becomes tall) top-down, then swap
+            // the axes. Layers keep `gap_y` between them, rows `gap_x`.
+            let turned = Spacing {
+                node_width: spacing.node_height,
+                node_height: spacing.node_width,
+                ..*spacing
+            };
+            let positions = layout(node_count, edges, &turned)?;
+            Ok(positions.into_iter().map(|(x, y)| (y, x)).collect())
+        }
+        Arrangement::Radial => radial(node_count, edges, spacing),
+        Arrangement::Grid => grid(node_count, edges, spacing),
+    }
+}
+
+/// Rings: layer `d` sits on a circle, each ring at least one step outside the
+/// last and big enough that its nodes are a step apart. A first layer of one
+/// node is the centre. Unlinked nodes are placed as in [`layout`].
+fn radial(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+    // Centres of two nodes are at least this far apart, which keeps two
+    // boxes of the default size from touching whatever the direction.
+    let step = spacing.node_width + spacing.gap_x;
+    let mut positions = vec![(0., 0.); node_count];
+    let mut radius = 0.;
+    for (d, layer) in layers.iter().enumerate() {
+        let n = layer.len();
+        let fit = if n < 2 {
+            0.
+        } else {
+            step / (2. * (PI / n as f32).sin())
+        };
+        radius = if d == 0 {
+            fit
+        } else {
+            (radius + step).max(fit)
+        };
+        for (k, &node) in layer.iter().enumerate() {
+            // From straight below the middle, so a chain runs downwards as it
+            // does in `TopDown`.
+            let angle = TAU * k as f32 / n as f32 + FRAC_PI_2;
+            positions[node] = (
+                radius * angle.cos() - spacing.node_width / 2.,
+                radius * angle.sin() - spacing.node_height / 2.,
+            );
+        }
+    }
+    // Move the tree so its top-left is at the origin.
+    let linked = || layers.iter().flatten().copied();
+    let min_x = linked().map(|n| positions[n].0).fold(f32::MAX, f32::min);
+    let min_y = linked().map(|n| positions[n].1).fold(f32::MAX, f32::min);
+    for n in linked() {
+        positions[n].0 -= min_x;
+        positions[n].1 -= min_y;
+    }
+    let (right, bottom) = linked().fold((0., 0.), |(x, y), n| {
+        (
+            f32::max(x, positions[n].0 + spacing.node_width),
+            f32::max(y, positions[n].1 + spacing.node_height),
+        )
+    });
+    let beside = if layers.is_empty() {
+        0.
+    } else {
+        right + 2. * spacing.gap_x
+    };
+    let wrap = row_width(node_count, spacing);
+    place_unlinked(
+        &mut positions,
+        &unlinked,
+        beside,
+        bottom + spacing.gap_y,
+        wrap,
+        spacing,
+    );
+    Ok(positions)
+}
+
+/// Reading order: layer by layer, then the unlinked nodes, filled into rows.
+/// A concept never comes before one of its prerequisites.
+fn grid(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+    let step_x = (spacing.node_width + spacing.gap_x).max(f32::EPSILON);
+    let step_y = spacing.node_height + spacing.gap_x;
+    let columns = ((node_count as f32 * step_y / step_x * 2.).sqrt().ceil() as usize).max(1);
+    let mut positions = vec![(0., 0.); node_count];
+    for (k, n) in layers.into_iter().flatten().chain(unlinked).enumerate() {
+        positions[n] = ((k % columns) as f32 * step_x, (k / columns) as f32 * step_y);
     }
     Ok(positions)
 }
@@ -401,5 +582,134 @@ mod tests {
         let edges: Vec<_> = (1..n).map(|i| (i - 1, i)).collect();
         let pos = layout(n, &edges, &Spacing::default()).unwrap();
         assert!(pos[0].1 < pos[n - 1].1);
+    }
+
+    #[test]
+    fn top_down_is_the_plain_layout() {
+        let edges = sample_dag(50, 6);
+        let s = Spacing::default();
+        assert_eq!(
+            arrange(Arrangement::TopDown, 50, &edges, &s),
+            layout(50, &edges, &s)
+        );
+    }
+
+    #[test]
+    fn every_arrangement_keeps_nodes_apart() {
+        let s = Spacing::default();
+        for (count, unlinked) in [(50, 6), (200, 10), (120, 60)] {
+            let edges = sample_dag(count, unlinked);
+            for arrangement in Arrangement::ALL {
+                let pos = arrange(arrangement, count, &edges, &s).unwrap();
+                assert_eq!(pos.len(), count);
+                assert_no_overlap(&pos, &s);
+            }
+        }
+    }
+
+    #[test]
+    fn every_arrangement_is_deterministic_and_starts_at_the_origin() {
+        let s = Spacing::default();
+        let edges = sample_dag(50, 6);
+        for arrangement in Arrangement::ALL {
+            let pos = arrange(arrangement, 50, &edges, &s).unwrap();
+            assert_eq!(Ok(pos.clone()), arrange(arrangement, 50, &edges, &s));
+            let min_x = pos.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+            let min_y = pos.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+            assert!(
+                min_x.abs() < 0.01 && min_y.abs() < 0.01,
+                "{arrangement:?} starts at ({min_x}, {min_y})"
+            );
+        }
+    }
+
+    #[test]
+    fn every_arrangement_rejects_a_cycle_and_a_bad_link() {
+        let s = Spacing::default();
+        for arrangement in Arrangement::ALL {
+            assert_eq!(
+                arrange(arrangement, 3, &[(0, 1), (1, 2), (2, 0)], &s),
+                Err(LayoutError::Cycle),
+                "{arrangement:?}"
+            );
+            assert_eq!(
+                arrange(arrangement, 2, &[(0, 5)], &s),
+                Err(LayoutError::EdgeOutOfRange { from: 0, to: 5 }),
+                "{arrangement:?}"
+            );
+            assert_eq!(arrange(arrangement, 0, &[], &s), Ok(vec![]));
+        }
+    }
+
+    #[test]
+    fn bottom_up_puts_prerequisites_below_dependents() {
+        let edges = sample_dag(50, 6);
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::BottomUp, 50, &edges, &s).unwrap();
+        for &(a, b) in &edges {
+            assert!(pos[a].1 > pos[b].1, "{a} should be below {b}");
+        }
+    }
+
+    #[test]
+    fn left_to_right_puts_prerequisites_left_of_dependents() {
+        let edges = sample_dag(50, 6);
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::LeftToRight, 50, &edges, &s).unwrap();
+        for &(a, b) in &edges {
+            assert!(pos[a].0 < pos[b].0, "{a} should be left of {b}");
+        }
+        // Layers are one step of node width and gap apart.
+        let chain = arrange(Arrangement::LeftToRight, 2, &[(0, 1)], &s).unwrap();
+        assert_eq!(chain[1].0 - chain[0].0, s.node_width + s.gap_y);
+        assert_eq!(chain[1].1, chain[0].1);
+    }
+
+    #[test]
+    fn radial_puts_each_layer_on_a_wider_ring() {
+        let s = Spacing::default();
+        // One root with six dependents.
+        let edges: Vec<_> = (1..7).map(|i| (0, i)).collect();
+        let pos = arrange(Arrangement::Radial, 7, &edges, &s).unwrap();
+        let centre = |n: usize| (pos[n].0 + s.node_width / 2., pos[n].1 + s.node_height / 2.);
+        let from_root = |n: usize| {
+            let (c, r) = (centre(0), centre(n));
+            ((c.0 - r.0).powi(2) + (c.1 - r.1).powi(2)).sqrt()
+        };
+        let ring = from_root(1);
+        assert!(ring >= s.node_width + s.gap_x - 0.01, "ring is {ring}");
+        for n in 2..7 {
+            assert!((from_root(n) - ring).abs() < 0.01, "node {n}");
+        }
+    }
+
+    #[test]
+    fn radial_puts_unlinked_nodes_right_of_the_tree() {
+        let s = Spacing::default();
+        let edges = sample_dag(50, 6);
+        let pos = arrange(Arrangement::Radial, 50, &edges, &s).unwrap();
+        let linked = |n: usize| edges.iter().any(|&(a, b)| a == n || b == n);
+        let tree_right = (0..50)
+            .filter(|&n| linked(n))
+            .map(|n| pos[n].0 + s.node_width)
+            .fold(f32::MIN, f32::max);
+        for n in (0..50).filter(|&n| !linked(n)) {
+            assert!(pos[n].0 > tree_right, "unlinked node {n} at {:?}", pos[n]);
+        }
+    }
+
+    #[test]
+    fn grid_reads_prerequisites_first() {
+        let edges = sample_dag(120, 20);
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::Grid, 120, &edges, &s).unwrap();
+        let before = |a: usize, b: usize| (pos[a].1, pos[a].0) < (pos[b].1, pos[b].0);
+        for &(a, b) in &edges {
+            assert!(before(a, b), "{a} should come before {b}");
+        }
+        // About twice as wide as tall: 120 nodes of 170 x 66 steps.
+        let width = pos.iter().map(|p| p.0).fold(0., f32::max) + s.node_width;
+        let height = pos.iter().map(|p| p.1).fold(0., f32::max) + s.node_height;
+        assert!(width > height && width < 4. * height, "{width} x {height}");
     }
 }
