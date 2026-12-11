@@ -164,27 +164,52 @@ fn link_in_view(view: Rect, from: Pos, to: Pos) -> bool {
     )
 }
 
-/// Whether a link through `points` (graph space) may touch `view`, judged by
-/// the box round the points: exact for what is painted, since a link is
-/// straight pieces between them. Run after [`link_in_view`], which is cheaper
-/// but allows for any shape.
+/// Whether a link through `points` (graph space) touches `view`: whether any
+/// of the straight pieces between the points does. Exact for what is painted.
+/// Run after [`link_in_view`], which is cheaper but allows for any shape.
 fn path_in_view(view: Rect, points: &[Pos]) -> bool {
-    let Some(&first) = points.first() else {
-        return false;
-    };
-    let (mut min, mut max) = (first, first);
-    for &(x, y) in points {
-        min = (min.0.min(x), min.1.min(y));
-        max = (max.0.max(x), max.1.max(y));
+    match points {
+        [] => false,
+        &[only] => segment_in_view(view, only, only),
+        _ => points
+            .windows(2)
+            .any(|piece| segment_in_view(view, piece[0], piece[1])),
     }
-    let margin = CULL_MARGIN;
-    overlaps(
-        view,
-        (
-            (min.0 - margin, min.1 - margin),
-            (max.0 + margin, max.1 + margin),
-        ),
-    )
+}
+
+/// Whether the straight piece from `a` to `b` touches `view` (with
+/// [`CULL_MARGIN`] to spare), by clipping it to the rectangle one side at a
+/// time (Liang and Barsky).
+fn segment_in_view(((left, top), (right, bottom)): Rect, a: Pos, b: Pos) -> bool {
+    let (left, top) = (left - CULL_MARGIN, top - CULL_MARGIN);
+    let (right, bottom) = (right + CULL_MARGIN, bottom + CULL_MARGIN);
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    // The part of the piece still inside, as shares of its length.
+    let (mut enter, mut leave) = (0_f32, 1_f32);
+    for (toward, room) in [
+        (-dx, a.0 - left),
+        (dx, right - a.0),
+        (-dy, a.1 - top),
+        (dy, bottom - a.1),
+    ] {
+        if toward == 0. {
+            // Parallel to this side: in or out for good.
+            if room < 0. {
+                return false;
+            }
+        } else {
+            let share = room / toward;
+            if toward < 0. {
+                enter = enter.max(share);
+            } else {
+                leave = leave.min(share);
+            }
+            if enter > leave {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Topmost node under a graph-space point, in paint order: selected nodes
@@ -1469,5 +1494,21 @@ mod tests {
         assert!(!path_in_view(view, &[(-600., 900.), (1100., 920.)]));
         assert!(!path_in_view(view, &[(800., 0.), (900., 100.)]));
         assert!(!path_in_view(view, &[]));
+    }
+
+    #[test]
+    fn a_diagonal_link_that_misses_the_view_is_not_painted_though_its_box_covers_it() {
+        let view = ((0., 0.), (500., 300.));
+        // x + y = 900 passes about 70 units beyond the view's far corner
+        // (500, 300), but the box round the link holds the whole view.
+        assert!(!path_in_view(view, &[(-100., 1000.), (1000., -100.)]));
+        // x + y = 700 cuts through the corner.
+        assert!(path_in_view(view, &[(-100., 800.), (800., -100.)]));
+        // A piece that stops just short of the view is kept for the margin.
+        assert!(path_in_view(view, &[(-60., 100.), (-4., 100.)]));
+        assert!(!path_in_view(view, &[(-60., 100.), (-20., 100.)]));
+        // One that runs along a side, outside or inside it.
+        assert!(!path_in_view(view, &[(-50., -50.), (-50., 400.)]));
+        assert!(path_in_view(view, &[(250., -50.), (250., 400.)]));
     }
 }
