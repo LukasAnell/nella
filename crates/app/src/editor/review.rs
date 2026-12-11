@@ -427,9 +427,13 @@ impl Editor {
             report(window, cx, format!("Couldn't save the review: {e}"));
             return;
         }
-        // The new review changes the schedule; `sync_cards` recomputes it.
+        // The new review changes the schedule: `sync_cards` adds it to the
+        // reviews it holds and redoes this concept's card.
         if let Some(open) = &mut self.open {
-            open.cards = None;
+            if let Some(reviews) = &mut open.reviews {
+                reviews.insert(0, record.clone());
+            }
+            open.reviewed.push(record.node_id);
         }
         let mixed_up_with: Vec<Uuid> = record
             .marks

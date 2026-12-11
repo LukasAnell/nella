@@ -169,9 +169,10 @@ impl Editor {
             report(window, cx, format!("Couldn't save the answer: {e}"));
             return;
         }
-        // The answer changes the cards; `sync_cards` works them out again.
+        // The answer changes the misconception cards, not the schedule:
+        // `sync_cards` works the cards out again.
         if let Some(open) = &mut self.open {
-            open.cards = None;
+            open.refresh = true;
         }
         self.close_card_review(window, cx);
         report(window, cx, Notification::success(message));

@@ -123,55 +123,94 @@ fn follow_up_note(card: &FollowUp) -> String {
 }
 
 impl Editor {
-    /// Fills `OpenMap::cards` if it is empty: the schedule of every reviewed
-    /// concept, worked out from the saved reviews. Called on every render,
-    /// like `sync_detail`; saving a review empties the cache, and so does
-    /// opening another map (a new `OpenMap`). It is also redone when the
-    /// concepts or links change (`OpenMap::shape`), including a concept
-    /// deleted or restored.
+    /// Keeps the schedule of the open map up to date: `OpenMap::cards` (the
+    /// card of every reviewed concept, worked out from the saved reviews),
+    /// `passed`, `pulled` and `follow_ups`. Called on every render, like
+    /// `sync_detail`, and does nothing when they are current. Opening a map
+    /// (a new `OpenMap`) or a new retention has it work everything out; a
+    /// saved review redoes that concept's card only (`OpenMap::reviewed`);
+    /// a saved card answer (`refresh`) or a change of concepts or links
+    /// (`OpenMap::shape`, including a concept deleted or restored) redoes
+    /// the rest but not the cards.
     pub(super) fn sync_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(open) = &self.open else {
+        let Some(open) = &mut self.open else {
             return;
         };
         let shape = Shape::of(&open.graph);
-        if open.cards.is_some() && open.shape == shape {
+        let up_to_date = open.cards.is_some()
+            && open.shape == shape
+            && open.reviewed.is_empty()
+            && !open.refresh;
+        if up_to_date {
             return;
         }
-        let worked_out = self
-            .store
-            .reviews_for_map(open.graph.map().id)
-            .map_err(|e| e.to_string())
-            .and_then(|reviews| {
-                let passed = passed_concepts(&reviews);
-                let pulled =
-                    pulled_in(&open.graph, &reviews, &self.scheduler).map_err(|e| e.to_string())?;
-                let answers = self
-                    .store
-                    .card_answers_for_map(open.graph.map().id)
-                    .map_err(|e| e.to_string())?;
-                let follow_ups = card::cards(&open.graph, &reviews, &answers);
-                self.scheduler
-                    .cards(&reviews)
-                    .map(|cards| (cards, passed, pulled, follow_ups))
-                    .map_err(|e| e.to_string())
-            });
+        // The saved reviews are kept from the last time, or read now. The
+        // cards depend on the reviews and the retention only, so they are
+        // kept too, except those of the concepts reviewed since; a new
+        // retention has emptied them. The rest (`passed`, `pulled`,
+        // `follow_ups`) is cheap, and also depends on the links.
+        let reviews = match open.reviews.take() {
+            Some(reviews) => Ok(reviews),
+            None => self
+                .store
+                .reviews_for_map(open.graph.map().id)
+                .map_err(|e| e.to_string()),
+        };
+        let reviewed = std::mem::take(&mut open.reviewed);
+        let kept = open.cards.take();
+        let worked_out = reviews.and_then(|reviews| {
+            let cards = match kept {
+                Some(mut cards) => {
+                    for id in &reviewed {
+                        let own: Vec<_> = reviews
+                            .iter()
+                            .filter(|r| r.node_id == *id)
+                            .cloned()
+                            .collect();
+                        match self.scheduler.card(&own).map_err(|e| e.to_string())? {
+                            Some(card) => cards.insert(*id, card),
+                            None => cards.remove(id),
+                        };
+                    }
+                    cards
+                }
+                None => self.scheduler.cards(&reviews).map_err(|e| e.to_string())?,
+            };
+            let passed = passed_concepts(&reviews);
+            let pulled =
+                pulled_in(&open.graph, &reviews, &self.scheduler).map_err(|e| e.to_string())?;
+            let answers = self
+                .store
+                .card_answers_for_map(open.graph.map().id)
+                .map_err(|e| e.to_string())?;
+            let follow_ups = card::cards(&open.graph, &reviews, &answers);
+            Ok((reviews, cards, passed, pulled, follow_ups))
+        });
         // On a failure the cache is still filled (empty), so the error is
         // shown once, not on every frame.
-        let (cards, passed, pulled, follow_ups) = worked_out.unwrap_or_else(|e| {
-            report(
-                window,
-                cx,
-                format!("Couldn't work out the review schedule: {e}"),
-            );
-            (HashMap::new(), HashSet::new(), HashMap::new(), Vec::new())
-        });
-        if let Some(open) = &mut self.open {
-            open.cards = Some(cards);
-            open.passed = passed;
-            open.pulled = pulled;
-            open.follow_ups = follow_ups;
-            open.shape = shape;
+        match worked_out {
+            Ok((reviews, cards, passed, pulled, follow_ups)) => {
+                open.reviews = Some(reviews);
+                open.cards = Some(cards);
+                open.passed = passed;
+                open.pulled = pulled;
+                open.follow_ups = follow_ups;
+            }
+            Err(e) => {
+                report(
+                    window,
+                    cx,
+                    format!("Couldn't work out the review schedule: {e}"),
+                );
+                open.reviews = None;
+                open.cards = Some(HashMap::new());
+                open.passed = HashSet::new();
+                open.pulled = HashMap::new();
+                open.follow_ups = Vec::new();
+            }
         }
+        open.shape = shape;
+        open.refresh = false;
     }
 
     /// The map header's "Due (n)" button: how many concepts are due, and a

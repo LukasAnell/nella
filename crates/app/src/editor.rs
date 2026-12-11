@@ -19,6 +19,7 @@ use nella_core::Uuid;
 use nella_core::history::History;
 use nella_core::layout::{self, Arrangement, LayoutError, Spacing};
 use nella_core::model::{EdgeKind, Map, MapGraph, Tint, now_millis};
+use nella_core::review::Review;
 use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
 use nella_core::skill_tree::{self, Standing};
@@ -230,9 +231,20 @@ struct OpenMap {
     /// together with `cards` (`nella_core::card`).
     follow_ups: Vec<nella_core::card::Card>,
     /// The schedule of each reviewed concept, worked out from the saved
-    /// reviews. `None` until `Editor::sync_cards` fills it; saving a review
-    /// empties it again.
+    /// reviews. `None` until `Editor::sync_cards` fills it; a new retention
+    /// empties it again (every card changes). A saved review only adds its
+    /// concept to `reviewed`, and `sync_cards` redoes that card.
     cards: Option<HashMap<Uuid, Card>>,
+    /// Every saved review of the map, newest first, kept in step with the
+    /// database so that `sync_cards` doesn't read them all again after each
+    /// review (about 70 ms for 28,000). `None` until `sync_cards` has read
+    /// them.
+    reviews: Option<Vec<Review>>,
+    /// The concepts reviewed since `cards` were worked out.
+    reviewed: Vec<Uuid>,
+    /// Set when a card answer was saved: `sync_cards` redoes `follow_ups`
+    /// and `pulled` (the cards of the schedule are unchanged).
+    refresh: bool,
     /// The concepts whose newest review was not Again, filled together with
     /// `cards`. The skill-tree standing is worked out from it and the
     /// current links on every frame, so editing a link updates the map at
@@ -279,6 +291,9 @@ impl OpenMap {
             study: None,
             follow_ups: Vec::new(),
             cards: None,
+            reviews: None,
+            reviewed: Vec::new(),
+            refresh: false,
             passed: HashSet::new(),
             pulled: HashMap::new(),
             shape: Shape::default(),
