@@ -831,8 +831,8 @@ impl Scene {
         let active = |n: usize| self.hovered == Some(n) || self.selected[n];
         // Only what touches the canvas is painted: on a map of a thousand
         // concepts, most of it is off screen once zoomed in.
-        let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let visible = view.visible(size);
+        let canvas = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let visible = view.visible(canvas);
 
         for (k, &(a, b, kind)) in self.edges.iter().enumerate() {
             let (ax, ay) = self.positions[a];
