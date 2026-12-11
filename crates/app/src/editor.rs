@@ -116,6 +116,18 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// A concept's title cut to fit a menu entry.
+fn short_title(title: &str) -> String {
+    const MAX: usize = 24;
+    let title = title.trim();
+    if title.chars().count() <= MAX {
+        title.to_string()
+    } else {
+        let cut: String = title.chars().take(MAX).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
 /// What is selected on the canvas: concepts, or one link, never both.
 #[derive(Default)]
 struct Selection {
@@ -1273,6 +1285,30 @@ impl Editor {
         cx.notify();
     }
 
+    /// Links two concepts from the header's Link menu: a requires-link with
+    /// `from` as the prerequisite, or a related link.
+    fn link_pair(
+        &mut self,
+        kind: EdgeKind,
+        from: Uuid,
+        to: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let added = match kind {
+            EdgeKind::Requires => open.history.add_requires(&mut open.graph, from, to),
+            EdgeKind::Related => open.history.add_related(&mut open.graph, from, to),
+        };
+        match added {
+            Ok(_) => self.save_open(window, cx),
+            Err(e) => report(window, cx, format!("Can't link these concepts: {e}.")),
+        }
+        cx.notify();
+    }
+
     fn reset_view(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
             open.viewport = Viewport::default();
@@ -1380,6 +1416,18 @@ impl Editor {
         let editor = cx.entity().downgrade();
         let menu_editor = editor.clone();
         let export_editor = editor.clone();
+        let link_editor = editor.clone();
+        // The two selected concepts, in map order, for the Link menu.
+        let pair: Vec<(Uuid, String)> = if open.selected.nodes.len() == 2 {
+            open.graph
+                .nodes()
+                .iter()
+                .filter(|n| open.selected.nodes.contains(&n.id))
+                .map(|n| (n.id, short_title(&n.title)))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         v_flex()
             .size_full()
@@ -1416,6 +1464,46 @@ impl Editor {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.step_history(false, window, cx)
                             })),
+                    )
+                    .child(
+                        Button::new("link-pair")
+                            .ghost()
+                            .label("Link")
+                            .disabled(pair.len() != 2)
+                            .dropdown_menu(move |menu, _, _| {
+                                let [(a, a_name), (b, b_name)] = match pair.as_slice() {
+                                    [first, second] => [first.clone(), second.clone()],
+                                    _ => return menu,
+                                };
+                                let item = |label: String, kind: EdgeKind, from: Uuid, to: Uuid| {
+                                    let editor = link_editor.clone();
+                                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                        editor
+                                            .update(cx, |this, cx| {
+                                                this.link_pair(kind, from, to, window, cx)
+                                            })
+                                            .ok();
+                                    })
+                                };
+                                menu.item(item(
+                                    format!("{b_name} requires {a_name}"),
+                                    EdgeKind::Requires,
+                                    a,
+                                    b,
+                                ))
+                                .item(item(
+                                    format!("{a_name} requires {b_name}"),
+                                    EdgeKind::Requires,
+                                    b,
+                                    a,
+                                ))
+                                .item(item(
+                                    format!("{a_name} and {b_name} are related"),
+                                    EdgeKind::Related,
+                                    a,
+                                    b,
+                                ))
+                            }),
                     )
                     .child(
                         Button::new("add-concept")
