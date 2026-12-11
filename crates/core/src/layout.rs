@@ -195,6 +195,10 @@ pub enum Arrangement {
     BottomUp,
     /// Prerequisites on the left; layers are columns.
     LeftToRight,
+    /// A tidy tree: each concept hangs under its deepest prerequisite (the
+    /// first one if several are as deep), siblings side by side, a parent
+    /// centred over its children and subtrees packed close together.
+    Tree,
     /// Layers are rings around the first layer, which is in the middle; a
     /// wide layer fills several rings, so the picture stays small.
     Radial,
@@ -208,10 +212,11 @@ pub enum Arrangement {
 
 impl Arrangement {
     /// Every arrangement, in the order a menu lists them.
-    pub const ALL: [Arrangement; 6] = [
+    pub const ALL: [Arrangement; 7] = [
         Arrangement::TopDown,
         Arrangement::BottomUp,
         Arrangement::LeftToRight,
+        Arrangement::Tree,
         Arrangement::Radial,
         Arrangement::RadialSpread,
         Arrangement::Grid,
@@ -249,6 +254,7 @@ pub fn arrange(
             let positions = layout(node_count, edges, &turned)?;
             Ok(positions.into_iter().map(|(x, y)| (y, x)).collect())
         }
+        Arrangement::Tree => tree(node_count, edges, spacing),
         Arrangement::Radial => radial(node_count, edges, spacing, false),
         Arrangement::RadialSpread => radial(node_count, edges, spacing, true),
         Arrangement::Grid => grid(node_count, edges, spacing),
@@ -351,6 +357,127 @@ fn radial(
         wrap,
         spacing,
     );
+    Ok(positions)
+}
+
+/// Puts the subtrees of `kids` side by side, each as close to the one before
+/// as their outlines allow, and returns their x positions (the first at 0)
+/// and the outline of them all together. An outline has one `(left, right)`
+/// extent per layer, starting at the layer of the kids; a layer with no node
+/// has `(INFINITY, NEG_INFINITY)`. The kids' own outlines (`contours`) are
+/// used up.
+fn place_subtrees(
+    kids: &[usize],
+    contours: &mut [Vec<(f32, f32)>],
+    step: f32,
+) -> (Vec<f32>, Vec<(f32, f32)>) {
+    let mut xs: Vec<f32> = Vec::with_capacity(kids.len());
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for &kid in kids {
+        let contour = std::mem::take(&mut contours[kid]);
+        // Never left of the sibling before, and a step right of everything
+        // already placed on any layer both reach.
+        let mut x = xs.last().copied().unwrap_or(0.);
+        for (&(left, _), &(_, right)) in contour.iter().zip(&merged) {
+            x = x.max(right + step - left);
+        }
+        if merged.len() < contour.len() {
+            merged.resize(contour.len(), (f32::INFINITY, f32::NEG_INFINITY));
+        }
+        for (m, &(left, right)) in merged.iter_mut().zip(&contour) {
+            m.0 = m.0.min(x + left);
+            m.1 = m.1.max(x + right);
+        }
+        xs.push(x);
+    }
+    (xs, merged)
+}
+
+/// A tidy tree (see [`Arrangement::Tree`]). Nodes are handled deepest layer
+/// first, with loops instead of recursion, so a long chain can't overflow
+/// the stack; the cost is the number of nodes times the depth of the tree.
+/// A node's layer is the same as in [`layout`], so prerequisites are always
+/// above their dependents. Unlinked nodes are placed as in [`layout`].
+fn tree(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+    let mut depth = vec![0; node_count];
+    for (d, layer) in layers.iter().enumerate() {
+        for &n in layer {
+            depth[n] = d;
+        }
+    }
+    // The deepest prerequisite is always on the layer just above, so a link
+    // from a parent never skips a layer.
+    let mut parent: Vec<Option<usize>> = vec![None; node_count];
+    for &(a, b) in edges {
+        let better = match parent[b] {
+            None => true,
+            Some(p) => depth[a] > depth[p] || (depth[a] == depth[p] && a < p),
+        };
+        if better {
+            parent[b] = Some(a);
+        }
+    }
+    let mut children = vec![Vec::new(); node_count];
+    for (n, p) in parent.iter().enumerate() {
+        if let Some(p) = p {
+            children[*p].push(n);
+        }
+    }
+    let mut roots = layers.first().cloned().unwrap_or_default();
+    roots.sort_unstable();
+    // Deepest first, so every node comes after all its children.
+    let order: Vec<usize> = layers.iter().rev().flatten().copied().collect();
+
+    let step = spacing.node_width + spacing.gap_x;
+    let mut contours: Vec<Vec<(f32, f32)>> = vec![Vec::new(); node_count];
+    // Where a node sits across from its parent.
+    let mut across = vec![0f32; node_count];
+    for &n in &order {
+        let (xs, merged) = place_subtrees(&children[n], &mut contours, step);
+        let mut contour = vec![(0., 0.)];
+        if let (Some(&first), Some(&last)) = (xs.first(), xs.last()) {
+            let centre = (first + last) / 2.;
+            for (&child, &x) in children[n].iter().zip(&xs) {
+                across[child] = x - centre;
+            }
+            contour.extend(merged.iter().map(|&(l, r)| (l - centre, r - centre)));
+        }
+        contours[n] = contour;
+    }
+    let (root_xs, _) = place_subtrees(&roots, &mut contours, step);
+    let mut x = vec![0f32; node_count];
+    for (&root, &root_x) in roots.iter().zip(&root_xs) {
+        x[root] = root_x;
+    }
+    for &n in order.iter().rev() {
+        for &child in &children[n] {
+            x[child] = x[n] + across[child];
+        }
+    }
+
+    let min_x = order.iter().map(|&n| x[n]).fold(f32::MAX, f32::min);
+    let step_y = spacing.node_height + spacing.gap_y;
+    let mut positions = vec![(0., 0.); node_count];
+    for &n in &order {
+        positions[n] = (x[n] - min_x, depth[n] as f32 * step_y);
+    }
+    let right = order
+        .iter()
+        .map(|&n| positions[n].0 + spacing.node_width)
+        .fold(0., f32::max);
+    let beside = if layers.is_empty() {
+        0.
+    } else {
+        right + 2. * spacing.gap_x
+    };
+    let below = layers.len() as f32 * step_y;
+    let wrap = row_width(node_count, spacing);
+    place_unlinked(&mut positions, &unlinked, beside, below, wrap, spacing);
     Ok(positions)
 }
 
@@ -701,6 +828,58 @@ mod tests {
         let chain = arrange(Arrangement::LeftToRight, 2, &[(0, 1)], &s).unwrap();
         assert_eq!(chain[1].0 - chain[0].0, s.node_width + s.gap_y);
         assert_eq!(chain[1].1, chain[0].1);
+    }
+
+    #[test]
+    fn tree_centres_a_parent_over_its_children() {
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::Tree, 3, &[(0, 1), (0, 2)], &s).unwrap();
+        let step = s.node_width + s.gap_x;
+        assert_eq!(pos[2].0 - pos[1].0, step);
+        assert_eq!(pos[0].0, pos[1].0 + step / 2.);
+        assert_eq!(pos[1].1, s.node_height + s.gap_y);
+        assert_eq!(pos[1].1, pos[2].1);
+    }
+
+    #[test]
+    fn tree_hangs_a_concept_under_its_deepest_prerequisite() {
+        let s = Spacing::default();
+        // 2 requires 0 and 1, and 1 requires 0: the chain is one column.
+        let pos = arrange(Arrangement::Tree, 3, &[(0, 1), (0, 2), (1, 2)], &s).unwrap();
+        assert_eq!(pos[0].0, pos[1].0);
+        assert_eq!(pos[1].0, pos[2].0);
+        assert!(pos[0].1 < pos[1].1 && pos[1].1 < pos[2].1);
+    }
+
+    #[test]
+    fn tree_puts_prerequisites_above_dependents() {
+        let edges = sample_dag(120, 20);
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::Tree, 120, &edges, &s).unwrap();
+        for &(a, b) in &edges {
+            assert!(pos[a].1 < pos[b].1, "{a} should be above {b}");
+        }
+    }
+
+    #[test]
+    fn tree_keeps_subtrees_together() {
+        let s = Spacing::default();
+        // Two roots with two children each: the children of one root are not
+        // split by a child of the other.
+        let edges = [(0, 2), (0, 3), (1, 4), (1, 5)];
+        let pos = arrange(Arrangement::Tree, 6, &edges, &s).unwrap();
+        let mut by_x: Vec<usize> = (2..6).collect();
+        by_x.sort_by(|&a, &b| pos[a].0.total_cmp(&pos[b].0));
+        assert_eq!(by_x, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn tree_handles_a_long_chain() {
+        let n = 2_000;
+        let edges: Vec<_> = (1..n).map(|i| (i - 1, i)).collect();
+        let pos = arrange(Arrangement::Tree, n, &edges, &Spacing::default()).unwrap();
+        assert!(pos.iter().all(|p| p.0 == pos[0].0));
+        assert!(pos[0].1 < pos[n - 1].1);
     }
 
     #[test]
