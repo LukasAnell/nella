@@ -183,8 +183,13 @@ impl Editor {
     }
 
     /// Starts a review of concept `id` and selects it, so the graph comes
-    /// back with it selected.
-    fn begin_review_now(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    /// back with it selected. Also used by study sessions (`study.rs`).
+    pub(super) fn begin_review_now(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let timer_minutes = self.settings.review_timer_minutes();
         let Some(open) = &mut self.open else {
             return;
@@ -342,7 +347,7 @@ impl Editor {
     }
 
     /// Leaves the review screen without saving.
-    fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
             open.review = None;
         }
@@ -359,6 +364,7 @@ impl Editor {
             review.stage == Stage::Explain && review.answer.read(cx).value().trim().is_empty();
         if nothing_to_lose {
             self.close_review(window, cx);
+            self.end_study(window, cx);
             return;
         }
         let editor = cx.entity().downgrade();
@@ -372,7 +378,11 @@ impl Editor {
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
                     editor
-                        .update(cx, |this, cx| this.close_review(window, cx))
+                        .update(cx, |this, cx| {
+                            this.close_review(window, cx);
+                            // In a study session this stops the session.
+                            this.end_study(window, cx);
+                        })
                         .ok();
                     true
                 })
@@ -432,6 +442,9 @@ impl Editor {
             cx,
             Notification::success(format!("Review saved as {}.", rating_name(rating))),
         );
+        // In a study session the next item opens first; the offer's dialog
+        // comes last so it keeps the focus.
+        self.study_after_review(rating, window, cx);
         self.offer_related(record.node_id, mixed_up_with, window, cx);
     }
 
@@ -446,6 +459,10 @@ impl Editor {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
         let title = SharedString::from(review.node.title.clone());
+        let label = match self.study_progress() {
+            Some(progress) => format!("Study · {map_name} · {progress}"),
+            None => format!("Review · {map_name}"),
+        };
 
         // The countdown, if there is a timer: muted while it runs, then red.
         let danger = theme.danger;
@@ -509,17 +526,21 @@ impl Editor {
                     .border_b_1()
                     .border_color(border)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("Review · {map_name}")),
-                    )
+                    .child(div().text_sm().text_color(muted).child(label))
                     .child(div().flex_1())
+                    .children(if review.stage == Stage::Explain {
+                        self.skip_button(cx)
+                    } else {
+                        None
+                    })
                     .child(
                         Button::new("cancel-review")
                             .ghost()
-                            .label("Cancel")
+                            .label(if self.studying() {
+                                "Stop session"
+                            } else {
+                                "Cancel"
+                            })
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.cancel_review(window, cx)),
                             ),

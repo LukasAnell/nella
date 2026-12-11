@@ -40,12 +40,14 @@ mod related;
 mod review;
 mod settings;
 mod stats;
+mod study;
 
 use detail::Detail;
 use files::ExportFormat;
 use follow_up::CardReview;
 use generate::Generating;
 use review::Reviewing;
+use study::Study;
 
 /// Title of a concept that has just been added.
 /// How the settings ask requires-links to be drawn.
@@ -206,6 +208,10 @@ struct OpenMap {
     /// A follow-up card being answered; like `review` it replaces the
     /// graph. Dropped with the map.
     card_review: Option<CardReview>,
+    /// A study session (everything due in a row), if one is running; the
+    /// review and card screens open from it one after the other. Dropped
+    /// with the map.
+    study: Option<Study>,
     /// The misconception cards of the map (cleared ones too), filled
     /// together with `cards` (`nella_core::card`).
     follow_ups: Vec<nella_core::card::Card>,
@@ -256,6 +262,7 @@ impl OpenMap {
             generating: None,
             review: None,
             card_review: None,
+            study: None,
             follow_ups: Vec::new(),
             cards: None,
             passed: HashSet::new(),
@@ -1478,6 +1485,7 @@ impl Editor {
                     )
                     .child(div().text_sm().text_color(muted).child(summary))
                     .child(div().flex_1())
+                    .child(self.study_button(open, cx))
                     .child(self.due_button(open, cx))
                     .child(self.stats_button(cx))
                     .child(

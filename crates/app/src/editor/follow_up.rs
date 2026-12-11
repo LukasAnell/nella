@@ -101,7 +101,7 @@ impl Editor {
     }
 
     /// Leaves the card screen without saving.
-    fn close_card_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_card_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
             open.card_review = None;
         }
@@ -116,6 +116,7 @@ impl Editor {
         };
         if card.stage == Stage::Answer && card.answer.read(cx).value().trim().is_empty() {
             self.close_card_review(window, cx);
+            self.end_study(window, cx);
             return;
         }
         let editor = cx.entity().downgrade();
@@ -129,7 +130,11 @@ impl Editor {
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
                     editor
-                        .update(cx, |this, cx| this.close_card_review(window, cx))
+                        .update(cx, |this, cx| {
+                            this.close_card_review(window, cx);
+                            // In a study session this stops the session.
+                            this.end_study(window, cx);
+                        })
                         .ok();
                     true
                 })
@@ -170,6 +175,8 @@ impl Editor {
         }
         self.close_card_review(window, cx);
         report(window, cx, Notification::success(message));
+        // In a study session, on to the next item.
+        self.study_after_answer(correct, window, cx);
     }
 
     /// The card screen, in place of the graph.
@@ -182,6 +189,10 @@ impl Editor {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let heading = move |text: &'static str| div().text_sm().text_color(muted).child(text);
+        let label = match self.study_progress() {
+            Some(progress) => format!("Study · {map_name} · {progress}"),
+            None => format!("Follow-up · {map_name}"),
+        };
 
         // The concept it was mixed up with, if the ⚠ named one that is still
         // in the map.
@@ -359,16 +370,25 @@ impl Editor {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(SharedString::from(shown.title.clone())),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("Follow-up · {map_name}")),
-                    )
+                    .child(div().text_sm().text_color(muted).child(label))
                     .child(div().flex_1())
-                    .child(Button::new("cancel-card").ghost().label("Cancel").on_click(
-                        cx.listener(|this, _, window, cx| this.cancel_card_review(window, cx)),
-                    )),
+                    .children(if shown.stage == Stage::Answer {
+                        self.skip_button(cx)
+                    } else {
+                        None
+                    })
+                    .child(
+                        Button::new("cancel-card")
+                            .ghost()
+                            .label(if self.studying() {
+                                "Stop session"
+                            } else {
+                                "Cancel"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_card_review(window, cx)
+                            })),
+                    ),
             )
             .child(
                 div()
