@@ -9,7 +9,7 @@
 //! positive) and the front end supplies it.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use uuid::Uuid;
 
@@ -448,6 +448,162 @@ pub fn rating_overrides(reviews: &[Review]) -> Overrides {
         }
     }
     out
+}
+
+/// How much of the map rests on one concept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependents {
+    pub node_id: Uuid,
+    /// Concepts that list this one as a direct prerequisite.
+    pub direct: u32,
+    /// Concepts that need this one, directly or through others (`direct`
+    /// included, each counted once).
+    pub all: u32,
+}
+
+/// The concepts other concepts need, the one with the most dependents first
+/// (ties: more direct ones first, then map order). Concepts nothing needs are
+/// left out. Purely about the links: reviews don't matter, and a concept
+/// without key points counts like any other.
+pub fn dependents(graph: &MapGraph) -> Vec<Dependents> {
+    let mut next: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for edge in graph.requires_edges() {
+        next.entry(edge.from_node).or_default().push(edge.to_node);
+    }
+
+    let mut all: Vec<Dependents> = graph
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            let direct = next.get(&node.id)?;
+            // Walk the links forward; a concept reached by two routes counts
+            // once.
+            let mut seen: HashSet<Uuid> = HashSet::new();
+            let mut stack: Vec<Uuid> = direct.clone();
+            while let Some(id) = stack.pop() {
+                if seen.insert(id) {
+                    stack.extend(next.get(&id).into_iter().flatten().copied());
+                }
+            }
+            Some(Dependents {
+                node_id: node.id,
+                direct: direct.len() as u32,
+                all: seen.len() as u32,
+            })
+        })
+        .collect();
+    // A stable sort keeps map order among equals.
+    all.sort_by(|a, b| b.all.cmp(&a.all).then(b.direct.cmp(&a.direct)));
+    all
+}
+
+/// A prerequisite that holds other concepts back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocker {
+    pub node_id: Uuid,
+    /// Concepts it keeps locked (not passed themselves).
+    pub locked: u32,
+    /// Concepts it puts at risk (passed, but this one is not now).
+    pub at_risk: u32,
+}
+
+/// The prerequisites that hold the most concepts back, from `standings` (see
+/// `skill_tree::standings`): most locked first (ties: more at risk, then map
+/// order). Only direct prerequisites count, as in the skill tree itself, so a
+/// concept three steps down is counted for the prerequisite next to it, not
+/// for the one at the root. Concepts that hold nothing back are left out.
+pub fn blockers(graph: &MapGraph, standings: &HashMap<Uuid, Standing>) -> Vec<Blocker> {
+    let mut counts: HashMap<Uuid, (u32, u32)> = HashMap::new();
+    for standing in standings.values() {
+        for &prerequisite in &standing.blocked_by {
+            let count = counts.entry(prerequisite).or_default();
+            match standing.state {
+                State::Locked => count.0 += 1,
+                State::AtRisk => count.1 += 1,
+                State::Open => {}
+            }
+        }
+    }
+
+    let mut all: Vec<Blocker> = graph
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            let &(locked, at_risk) = counts.get(&node.id)?;
+            Some(Blocker {
+                node_id: node.id,
+                locked,
+                at_risk,
+            })
+        })
+        .collect();
+    all.sort_by(|a, b| b.locked.cmp(&a.locked).then(b.at_risk.cmp(&a.at_risk)));
+    all
+}
+
+/// The longest run of concepts that each need the one before, from the one to
+/// learn first to the one to learn last. If several are equally long, the one
+/// that ends at the earliest concept in map order. Empty when the map has no
+/// requires-link. Purely about the links.
+pub fn longest_chain(graph: &MapGraph) -> Vec<Uuid> {
+    let mut next: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut waiting: HashMap<Uuid, usize> = HashMap::new();
+    for edge in graph.requires_edges() {
+        next.entry(edge.from_node).or_default().push(edge.to_node);
+        *waiting.entry(edge.to_node).or_default() += 1;
+    }
+
+    // For each concept: the length of the longest chain ending in it, and the
+    // concept before it on that chain. Worked out from the roots on, each
+    // concept once all its prerequisites are done (links never form a cycle).
+    let mut best: HashMap<Uuid, (u32, Option<Uuid>)> = HashMap::new();
+    let mut queue: VecDeque<Uuid> = graph
+        .nodes()
+        .iter()
+        .map(|n| n.id)
+        .filter(|id| !waiting.contains_key(id))
+        .collect();
+    for &id in &queue {
+        best.insert(id, (1, None));
+    }
+    while let Some(id) = queue.pop_front() {
+        let length = best[&id].0;
+        for &to in next.get(&id).into_iter().flatten() {
+            let entry = best.entry(to).or_insert((0, None));
+            if length + 1 > entry.0 {
+                *entry = (length + 1, Some(id));
+            }
+            let left = waiting
+                .get_mut(&to)
+                .expect("a concept with a prerequisite is waiting for it");
+            *left -= 1;
+            if *left == 0 {
+                queue.push_back(to);
+            }
+        }
+    }
+
+    let mut end: Option<(Uuid, u32)> = None;
+    for node in graph.nodes() {
+        if let Some(&(length, _)) = best.get(&node.id)
+            && end.is_none_or(|(_, longest)| length > longest)
+        {
+            end = Some((node.id, length));
+        }
+    }
+    let Some((mut id, length)) = end else {
+        return Vec::new();
+    };
+    if length < 2 {
+        return Vec::new();
+    }
+    let mut chain = vec![id];
+    while let Some(&(_, Some(before))) = best.get(&id) {
+        chain.push(before);
+        id = before;
+    }
+    chain.reverse();
+    chain
 }
 
 /// The local days with a review, oldest first, each once.
@@ -903,5 +1059,102 @@ mod tests {
         );
         assert_eq!(overrides.total(), 5);
         assert_eq!(rating_overrides(&[]), Overrides::default());
+    }
+
+    #[test]
+    fn dependents_count_everything_downstream_once() {
+        let (mut graph, ids) = map_with(5);
+        let [a, b, c, d, _e] = [ids[0], ids[1], ids[2], ids[3], ids[4]];
+        // A diamond: d is reached from a by two routes. e is not linked.
+        graph.add_requires(a, b).unwrap();
+        graph.add_requires(a, c).unwrap();
+        graph.add_requires(b, d).unwrap();
+        graph.add_requires(c, d).unwrap();
+
+        let found = dependents(&graph);
+        let seen: Vec<(Uuid, u32, u32)> =
+            found.iter().map(|x| (x.node_id, x.direct, x.all)).collect();
+        // d and e have no dependents; b and c tie, so map order decides.
+        assert_eq!(seen, [(a, 2, 3), (b, 1, 1), (c, 1, 1)]);
+    }
+
+    #[test]
+    fn dependents_rank_by_how_many_rest_on_a_concept() {
+        let (mut graph, ids) = map_with(5);
+        // `a` has two direct dependents; `c` has one, but a chain behind it.
+        graph.add_requires(ids[0], ids[1]).unwrap();
+        graph.add_requires(ids[0], ids[4]).unwrap();
+        graph.add_requires(ids[2], ids[3]).unwrap();
+        graph.add_requires(ids[3], ids[1]).unwrap();
+
+        let order: Vec<(Uuid, u32)> = dependents(&graph)
+            .iter()
+            .map(|x| (x.node_id, x.all))
+            .collect();
+        // a and c both have two dependents downstream, a has more direct
+        // ones; d has one.
+        assert_eq!(order, [(ids[0], 2), (ids[2], 2), (ids[3], 1)]);
+    }
+
+    #[test]
+    fn a_map_without_links_has_no_dependents_and_no_chain() {
+        let (graph, _) = map_with(3);
+        assert!(dependents(&graph).is_empty());
+        assert!(longest_chain(&graph).is_empty());
+        let empty = MapGraph::new("Empty");
+        assert!(dependents(&empty).is_empty());
+        assert!(longest_chain(&empty).is_empty());
+    }
+
+    #[test]
+    fn blockers_count_the_locked_and_at_risk_concepts_they_hold_back() {
+        let (mut graph, ids) = map_with(6);
+        let [a, b, c, d, e, f] = [ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]];
+        graph.add_requires(a, b).unwrap();
+        graph.add_requires(a, c).unwrap();
+        graph.add_requires(a, d).unwrap();
+        graph.add_requires(e, f).unwrap();
+        // c was passed before a was failed: at risk. b and d were never
+        // reviewed: locked. e was never reviewed, so it locks f.
+        let reviews = [review(c, 0, Rating::Good), review(a, DAY, Rating::Again)];
+        let standings = standings(&graph, &reviews);
+
+        let found = blockers(&graph, &standings);
+        let seen: Vec<(Uuid, u32, u32)> = found
+            .iter()
+            .map(|x| (x.node_id, x.locked, x.at_risk))
+            .collect();
+        assert_eq!(seen, [(a, 2, 1), (e, 1, 0)]);
+    }
+
+    #[test]
+    fn nothing_blocks_when_everything_is_passed() {
+        let (mut graph, ids) = map_with(2);
+        graph.add_requires(ids[0], ids[1]).unwrap();
+        let reviews = [review(ids[0], 0, Rating::Good)];
+        let standings = standings(&graph, &reviews);
+        assert!(blockers(&graph, &standings).is_empty());
+    }
+
+    #[test]
+    fn the_longest_chain_runs_from_the_first_concept_to_the_last() {
+        let (mut graph, ids) = map_with(5);
+        let [a, b, c, d, e] = [ids[0], ids[1], ids[2], ids[3], ids[4]];
+        // a, b, c, d is the longest; a to d directly and e to d are shorter.
+        graph.add_requires(a, b).unwrap();
+        graph.add_requires(b, c).unwrap();
+        graph.add_requires(c, d).unwrap();
+        graph.add_requires(a, d).unwrap();
+        graph.add_requires(e, d).unwrap();
+
+        assert_eq!(longest_chain(&graph), [a, b, c, d]);
+    }
+
+    #[test]
+    fn of_two_equal_chains_the_earlier_one_in_the_map_wins() {
+        let (mut graph, ids) = map_with(4);
+        graph.add_requires(ids[2], ids[3]).unwrap();
+        graph.add_requires(ids[0], ids[1]).unwrap();
+        assert_eq!(longest_chain(&graph), [ids[0], ids[1]]);
     }
 }
