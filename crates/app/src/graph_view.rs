@@ -68,7 +68,7 @@ const MIN_TITLE_ZOOM: f32 = 0.4;
 fn dash_pattern(zoom: f32) -> (f32, f32) {
     (DASH.max(DASH / zoom), DASH_GAP.max(DASH_GAP / zoom))
 }
-const MIN_ZOOM: f32 = 0.05;
+const MIN_ZOOM: f32 = 0.01;
 const MAX_ZOOM: f32 = 3.;
 
 /// Where the graph sits on the canvas:
