@@ -184,9 +184,9 @@ fn place_unlinked(
     }
 }
 
-/// The ways Auto-layout can arrange a map. All of them put prerequisites
-/// before dependents (above, below, left of, inside or earlier in reading
-/// order) and fail on a cycle.
+/// The ways Auto-layout can arrange a map. All of them fail on a cycle. All
+/// but `Outline` put every prerequisite before its dependents (above, below,
+/// left of, inside or earlier in reading order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrangement {
     /// Prerequisites on top, layer by layer: [`layout`].
@@ -199,6 +199,10 @@ pub enum Arrangement {
     /// first one if several are as deep), siblings side by side, a parent
     /// centred over its children and subtrees packed close together.
     Tree,
+    /// A list, one concept per row, each indented under its parent as in
+    /// [`Arrangement::Tree`], in columns if it is long. Unlinked concepts
+    /// come last. Only a concept's parent is sure to come before it.
+    Outline,
     /// Layers are rings around the first layer, which is in the middle; a
     /// wide layer fills several rings, so the picture stays small.
     Radial,
@@ -212,11 +216,12 @@ pub enum Arrangement {
 
 impl Arrangement {
     /// Every arrangement, in the order a menu lists them.
-    pub const ALL: [Arrangement; 7] = [
+    pub const ALL: [Arrangement; 8] = [
         Arrangement::TopDown,
         Arrangement::BottomUp,
         Arrangement::LeftToRight,
         Arrangement::Tree,
+        Arrangement::Outline,
         Arrangement::Radial,
         Arrangement::RadialSpread,
         Arrangement::Grid,
@@ -255,6 +260,7 @@ pub fn arrange(
             Ok(positions.into_iter().map(|(x, y)| (y, x)).collect())
         }
         Arrangement::Tree => tree(node_count, edges, spacing),
+        Arrangement::Outline => outline(node_count, edges, spacing),
         Arrangement::Radial => radial(node_count, edges, spacing, false),
         Arrangement::RadialSpread => radial(node_count, edges, spacing, true),
         Arrangement::Grid => grid(node_count, edges, spacing),
@@ -393,25 +399,22 @@ fn place_subtrees(
     (xs, merged)
 }
 
-/// A tidy tree (see [`Arrangement::Tree`]). Nodes are handled deepest layer
-/// first, with loops instead of recursion, so a long chain can't overflow
-/// the stack; the cost is the number of nodes times the depth of the tree.
-/// A node's layer is the same as in [`layout`], so prerequisites are always
-/// above their dependents. Unlinked nodes are placed as in [`layout`].
-fn tree(
-    node_count: usize,
-    edges: &[(usize, usize)],
-    spacing: &Spacing,
-) -> Result<Vec<Pos>, LayoutError> {
-    let Layers { layers, unlinked } = layered(node_count, edges)?;
+/// Each node's layer, from `Layers::layers`; 0 for an unlinked node.
+fn layer_of(layers: &[Vec<usize>], node_count: usize) -> Vec<usize> {
     let mut depth = vec![0; node_count];
     for (d, layer) in layers.iter().enumerate() {
         for &n in layer {
             depth[n] = d;
         }
     }
-    // The deepest prerequisite is always on the layer just above, so a link
-    // from a parent never skips a layer.
+    depth
+}
+
+/// The children of each node in the tree arrangements, in index order. A
+/// node's parent is its deepest prerequisite (the first if several are as
+/// deep), which is always on the layer just above, so a link from a parent
+/// never skips a layer.
+fn tree_children(node_count: usize, edges: &[(usize, usize)], depth: &[usize]) -> Vec<Vec<usize>> {
     let mut parent: Vec<Option<usize>> = vec![None; node_count];
     for &(a, b) in edges {
         let better = match parent[b] {
@@ -428,6 +431,22 @@ fn tree(
             children[*p].push(n);
         }
     }
+    children
+}
+
+/// A tidy tree (see [`Arrangement::Tree`]). Nodes are handled deepest layer
+/// first, with loops instead of recursion, so a long chain can't overflow
+/// the stack; the cost is the number of nodes times the depth of the tree.
+/// A node's layer is the same as in [`layout`], so prerequisites are always
+/// above their dependents. Unlinked nodes are placed as in [`layout`].
+fn tree(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+    let depth = layer_of(&layers, node_count);
+    let children = tree_children(node_count, edges, &depth);
     let mut roots = layers.first().cloned().unwrap_or_default();
     roots.sort_unstable();
     // Deepest first, so every node comes after all its children.
@@ -478,6 +497,54 @@ fn tree(
     let below = layers.len() as f32 * step_y;
     let wrap = row_width(node_count, spacing);
     place_unlinked(&mut positions, &unlinked, beside, below, wrap, spacing);
+    Ok(positions)
+}
+
+/// A column of a long outline holds at least this many rows.
+const MIN_COLUMN_ROWS: usize = 25;
+
+/// An outline (see [`Arrangement::Outline`]): the nodes in depth-first order
+/// of the tree of [`tree_children`], one per row, each indented by its layer.
+/// Rows past what fits in about a screen-shaped picture (twice as wide as
+/// tall, at least `MIN_COLUMN_ROWS` rows) continue in the next column.
+fn outline(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+    let depth = layer_of(&layers, node_count);
+    let children = tree_children(node_count, edges, &depth);
+    let mut roots = layers.first().cloned().unwrap_or_default();
+    roots.sort_unstable();
+    roots.extend(unlinked);
+
+    // Depth first, children in index order: stack the roots and children
+    // backwards so the first comes off first.
+    let mut order = Vec::with_capacity(node_count);
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(n) = stack.pop() {
+        order.push(n);
+        stack.extend(children[n].iter().rev());
+    }
+
+    let indent = spacing.node_width / 4.;
+    let row_step = spacing.node_height + spacing.gap_x / 2.;
+    let deepest = depth.iter().copied().max().unwrap_or(0);
+    let column_width =
+        (deepest as f32 * indent + spacing.node_width + 2. * spacing.gap_x).max(f32::EPSILON);
+    let columns = ((2. * node_count as f32 * row_step / column_width)
+        .sqrt()
+        .ceil() as usize)
+        .max(1);
+    let rows = node_count.div_ceil(columns).max(MIN_COLUMN_ROWS);
+    let mut positions = vec![(0., 0.); node_count];
+    for (k, &n) in order.iter().enumerate() {
+        positions[n] = (
+            (k / rows) as f32 * column_width + depth[n] as f32 * indent,
+            (k % rows) as f32 * row_step,
+        );
+    }
     Ok(positions)
 }
 
@@ -880,6 +947,45 @@ mod tests {
         let pos = arrange(Arrangement::Tree, n, &edges, &Spacing::default()).unwrap();
         assert!(pos.iter().all(|p| p.0 == pos[0].0));
         assert!(pos[0].1 < pos[n - 1].1);
+    }
+
+    #[test]
+    fn outline_lists_children_under_their_parent() {
+        let s = Spacing::default();
+        // 0 has children 1 and 2; 1 has child 3. Depth first: 0, 1, 3, 2.
+        let edges = [(0, 1), (0, 2), (1, 3)];
+        let pos = arrange(Arrangement::Outline, 4, &edges, &s).unwrap();
+        let indent = s.node_width / 4.;
+        let row = s.node_height + s.gap_x / 2.;
+        assert_eq!(pos[0], (0., 0.));
+        assert_eq!(pos[1], (indent, row));
+        assert_eq!(pos[3], (2. * indent, 2. * row));
+        assert_eq!(pos[2], (indent, 3. * row));
+    }
+
+    #[test]
+    fn outline_puts_a_concept_under_its_deepest_prerequisite_and_unlinked_ones_last() {
+        let s = Spacing::default();
+        // 3 requires 1 and 2 (both deeper than 0); 4 has no links.
+        let edges = [(0, 1), (0, 2), (1, 3), (2, 3)];
+        let pos = arrange(Arrangement::Outline, 5, &edges, &s).unwrap();
+        let row = s.node_height + s.gap_x / 2.;
+        // 0, 1, 3 (under 1, the first of two equally deep), 2, then 4.
+        assert_eq!(pos[3].1, 2. * row);
+        assert_eq!(pos[2].1, 3. * row);
+        assert_eq!(pos[4], (0., 4. * row));
+    }
+
+    #[test]
+    fn a_long_outline_continues_in_columns() {
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::Outline, 200, &[], &s).unwrap();
+        let row = s.node_height + s.gap_x / 2.;
+        let height = pos.iter().map(|p| p.1).fold(0., f32::max);
+        let width = pos.iter().map(|p| p.0).fold(0., f32::max);
+        assert!(height <= (MIN_COLUMN_ROWS - 1) as f32 * row, "{height}");
+        assert!(width > height, "{width} x {height}");
+        assert_no_overlap(&pos, &s);
     }
 
     #[test]
