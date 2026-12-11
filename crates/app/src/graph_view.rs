@@ -164,6 +164,29 @@ fn link_in_view(view: Rect, from: Pos, to: Pos) -> bool {
     )
 }
 
+/// Whether a link through `points` (graph space) may touch `view`, judged by
+/// the box round the points: exact for what is painted, since a link is
+/// straight pieces between them. Run after [`link_in_view`], which is cheaper
+/// but allows for any shape.
+fn path_in_view(view: Rect, points: &[Pos]) -> bool {
+    let Some(&first) = points.first() else {
+        return false;
+    };
+    let (mut min, mut max) = (first, first);
+    for &(x, y) in points {
+        min = (min.0.min(x), min.1.min(y));
+        max = (max.0.max(x), max.1.max(y));
+    }
+    let margin = CULL_MARGIN;
+    overlaps(
+        view,
+        (
+            (min.0 - margin, min.1 - margin),
+            (max.0 + margin, max.1 + margin),
+        ),
+    )
+}
+
 /// Topmost node under a graph-space point, in paint order: selected nodes
 /// paint over the others, and later nodes over earlier ones.
 pub fn hit_test(graph: &MapGraph, selected: &HashSet<Uuid>, (x, y): Pos) -> Option<Uuid> {
@@ -843,6 +866,16 @@ impl Scene {
             if !link_in_view(visible, (ax, ay), (bx, by)) {
                 continue;
             }
+            // The points the link really runs through, now that the cheap
+            // test above has let it by.
+            let path = if kind == EdgeKind::Related {
+                vec![node_center(ax, ay), node_center(bx, by)]
+            } else {
+                link_path(self.options, (ax, ay), (bx, by))
+            };
+            if !path_in_view(visible, &path) {
+                continue;
+            }
             let (color, width) = if self.selected_link == Some(k) {
                 (self.colors.accent, 3.)
             } else if active(a) || active(b) {
@@ -851,10 +884,8 @@ impl Scene {
                 (self.colors.edge, 1.25)
             };
             if kind == EdgeKind::Related {
-                let ends = (node_center(ax, ay), node_center(bx, by));
-                self.paint_dashed(origin, ends, color, width, window);
+                self.paint_dashed(origin, (path[0], path[1]), color, width, window);
             } else {
-                let path = link_path(self.options, (ax, ay), (bx, by));
                 self.paint_link(origin, &path, color, width, window);
             }
         }
@@ -1099,7 +1130,7 @@ mod tests {
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
         NODE_W, Pos, Side, Viewport, anchors, fade, handle_at, link_gesture, link_in_view,
-        link_path, node_in_view, split_arrow, tint_color,
+        link_path, node_in_view, path_in_view, split_arrow, tint_color,
     };
     use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
@@ -1421,5 +1452,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_link_is_painted_only_if_its_own_path_touches_the_view() {
+        let view = ((0., 0.), (500., 300.));
+        // Both ends off screen, the line across it.
+        assert!(path_in_view(view, &[(-100., 100.), (700., 120.)]));
+        // A bend that dips into the view.
+        assert!(path_in_view(
+            view,
+            &[(-100., -100.), (-100., 100.), (50., 100.)]
+        ));
+        // Nowhere near it, though the conservative box (which allows for a
+        // curve's swing) would have kept it.
+        assert!(!path_in_view(view, &[(-600., 900.), (1100., 920.)]));
+        assert!(!path_in_view(view, &[(800., 0.), (900., 100.)]));
+        assert!(!path_in_view(view, &[]));
     }
 }
