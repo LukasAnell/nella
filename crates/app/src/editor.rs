@@ -1612,6 +1612,10 @@ impl Editor {
                             };
                             menu.item(item("JSON (lossless backup)…", ExportFormat::Json))
                                 .item(item("CSV (title, requires, notes)…", ExportFormat::Csv))
+                                .item(item(
+                                    "Reviews as CSV (for analysis)…",
+                                    ExportFormat::Reviews,
+                                ))
                         },
                     )),
             )

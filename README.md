@@ -134,6 +134,8 @@ Each import becomes a new map. A JSON file whose map is already in nella is impo
 
 CSV has one row per concept, and `requires` lists prerequisite titles separated by `;`. Titles must be unique.
 
+**Reviews as CSV** (in the Export menu) writes `<map>-reviews.csv` for a spreadsheet or pandas: one row per review, oldest first, with the concept, the start and finish time (UTC), the seconds between them, the rating, the rating the marks suggested, and how many key points were marked covered, partial, missed and wrong. It can't be imported. Reviews imported from Anki have marks made up from the rating: the `replayed` column is `true` for them (and for reviews where nothing was typed), so filter on it before looking at marks.
+
 ```csv
 title,requires,notes
 Matrices,,

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use nella_core::card::CardAnswer;
-use nella_core::exchange::{csv, json, outline};
+use nella_core::exchange::{csv, json, outline, reviews};
 use nella_core::model::MapGraph;
 use nella_core::review::Review;
 
@@ -125,7 +125,7 @@ impl Editor {
         let Some(open) = &self.open else {
             return;
         };
-        let (text, extension) = match format {
+        let (text, suffix) = match format {
             ExportFormat::Json => {
                 // The review history goes into the file with the map.
                 let reviews = match self.store.reviews_for_map(open.graph.map().id) {
@@ -144,10 +144,20 @@ impl Editor {
                 };
                 (
                     Ok(json::export_with_history(&open.graph, &reviews, &answers)),
-                    "json",
+                    ".json",
                 )
             }
-            ExportFormat::Csv => (csv::export(&open.graph), "csv"),
+            ExportFormat::Csv => (csv::export(&open.graph), ".csv"),
+            ExportFormat::Reviews => {
+                let done = match self.store.reviews_for_map(open.graph.map().id) {
+                    Ok(done) => done,
+                    Err(e) => {
+                        report(window, cx, format!("Couldn't read the reviews: {e}"));
+                        return;
+                    }
+                };
+                (Ok(reviews::export(&open.graph, &done)), "-reviews.csv")
+            }
         };
         let text = match text {
             Ok(text) => text,
@@ -156,7 +166,7 @@ impl Editor {
                 return;
             }
         };
-        let name = format!("{}.{extension}", file_stem(&open.graph.map().name));
+        let name = format!("{}{suffix}", file_stem(&open.graph.map().name));
         let dir = dirs::document_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -193,6 +203,8 @@ pub(super) enum ExportFormat {
     Json,
     /// `title,requires,notes`, for spreadsheets.
     Csv,
+    /// One row per review, for analysis; can't be imported.
+    Reviews,
 }
 
 /// A file's text as a map, its review history and its card answers, read by
