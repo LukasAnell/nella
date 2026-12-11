@@ -195,7 +195,8 @@ pub enum Arrangement {
     BottomUp,
     /// Prerequisites on the left; layers are columns.
     LeftToRight,
-    /// Layers are rings; the first layer is in the middle.
+    /// Layers are rings around the first layer, which is in the middle; a
+    /// wide layer fills several rings.
     Radial,
     /// All concepts in reading order (prerequisites first) in a block about
     /// twice as wide as tall, with no gaps for layers.
@@ -249,9 +250,22 @@ pub fn arrange(
     }
 }
 
-/// Rings: layer `d` sits on a circle, each ring at least one step outside the
-/// last and big enough that its nodes are a step apart. A first layer of one
-/// node is the centre. Unlinked nodes are placed as in [`layout`].
+/// How many nodes fit on a ring of this radius with their centres at least
+/// `step` apart; at the very middle, one.
+fn ring_capacity(radius: f32, step: f32) -> usize {
+    if radius * 2. < step {
+        1
+    } else {
+        // The margin keeps a ring that fits exactly (six at one step) from
+        // being rounded down.
+        (PI / (step / (2. * radius)).asin() + 1e-3) as usize
+    }
+}
+
+/// Rings: each layer starts on a ring one step outside the last and takes as
+/// many nodes as fit a step apart; the rest go on rings a step further out. The
+/// first layer starts in the middle with one node. Unlinked nodes are placed
+/// as in [`layout`].
 fn radial(
     node_count: usize,
     edges: &[(usize, usize)],
@@ -262,27 +276,27 @@ fn radial(
     // boxes of the default size from touching whatever the direction.
     let step = spacing.node_width + spacing.gap_x;
     let mut positions = vec![(0., 0.); node_count];
-    let mut radius = 0.;
+    // Radius of the outermost ring so far.
+    let mut outer = 0.;
     for (d, layer) in layers.iter().enumerate() {
-        let n = layer.len();
-        let fit = if n < 2 {
-            0.
-        } else {
-            step / (2. * (PI / n as f32).sin())
-        };
-        radius = if d == 0 {
-            fit
-        } else {
-            (radius + step).max(fit)
-        };
-        for (k, &node) in layer.iter().enumerate() {
-            // From straight below the middle, so a chain runs downwards as it
-            // does in `TopDown`.
-            let angle = TAU * k as f32 / n as f32 + FRAC_PI_2;
-            positions[node] = (
-                radius * angle.cos() - spacing.node_width / 2.,
-                radius * angle.sin() - spacing.node_height / 2.,
-            );
+        let mut radius = if d == 0 { 0. } else { outer + step };
+        let mut rest = layer.as_slice();
+        // A layer too wide for one ring fills several, a step apart: a ring
+        // as long as the layer would make the map huge.
+        while !rest.is_empty() {
+            let (ring, after) = rest.split_at(ring_capacity(radius, step).min(rest.len()));
+            for (k, &node) in ring.iter().enumerate() {
+                // From straight below the middle, so a chain runs downwards
+                // as it does in `TopDown`.
+                let angle = TAU * k as f32 / ring.len() as f32 + FRAC_PI_2;
+                positions[node] = (
+                    radius * angle.cos() - spacing.node_width / 2.,
+                    radius * angle.sin() - spacing.node_height / 2.,
+                );
+            }
+            outer = radius;
+            radius += step;
+            rest = after;
         }
     }
     // Move the tree so its top-left is at the origin.
@@ -681,6 +695,18 @@ mod tests {
         for n in 2..7 {
             assert!((from_root(n) - ring).abs() < 0.01, "node {n}");
         }
+    }
+
+    #[test]
+    fn radial_wraps_a_wide_layer_into_several_rings() {
+        let s = Spacing::default();
+        // One root with 300 dependents: one ring would be 8,000 units wide.
+        let edges: Vec<_> = (1..301).map(|i| (0, i)).collect();
+        let pos = arrange(Arrangement::Radial, 301, &edges, &s).unwrap();
+        let width = pos.iter().map(|p| p.0).fold(0., f32::max) + s.node_width;
+        let height = pos.iter().map(|p| p.1).fold(0., f32::max) + s.node_height;
+        assert!(width < 4_000. && height < 4_000., "{width} x {height}");
+        assert_no_overlap(&pos, &s);
     }
 
     #[test]
