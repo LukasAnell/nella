@@ -4,6 +4,6 @@ members = ["crates/*"]
 
 [workspace.package]
 # The one version of every crate and of the program; a release tag is v<this>.
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
