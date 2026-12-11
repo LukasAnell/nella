@@ -32,15 +32,15 @@ jobs:
           # older glibc runs on more distributions than a newer one.
           - name: linux-x86_64
             os: ubuntu-22.04
-            bin: nella-app
+            bin: nella
             pack: tar
           - name: windows-x86_64
             os: windows-latest
-            bin: nella-app.exe
+            bin: nella.exe
             pack: zip
           - name: macos-arm64
             os: macos-latest
-            bin: nella-app
+            bin: nella
             pack: tar
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
