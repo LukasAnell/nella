@@ -8,6 +8,7 @@ mod math;
 mod theme;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
@@ -37,6 +38,23 @@ fn open_store() -> Result<Store, String> {
     let path = db_path()?;
     Store::open(&path).map_err(|e| format!("can't open {}: {e}", path.display()))
 }
+
+/// The window icon: `assets/icon.png`, drawn by `assets/make_icon.py`. Only X11
+/// takes it from the window options; on Wayland the icon comes from a
+/// `nella.desktop` file that matches `APP_ID`.
+fn window_icon() -> Option<Arc<::image::RgbaImage>> {
+    match ::image::load_from_memory(include_bytes!("../assets/icon.png")) {
+        Ok(icon) => Some(Arc::new(icon.to_rgba8())),
+        Err(e) => {
+            eprintln!("nella: can't read the window icon: {e}");
+            None
+        }
+    }
+}
+
+/// The application ID that Wayland and X11 desktops use to group windows and
+/// find the `.desktop` file (and so the icon).
+const APP_ID: &str = "nella";
 
 /// Shown instead of the editor when the database can't be opened.
 struct StartupError(SharedString);
@@ -70,6 +88,8 @@ fn main() {
                     title: Some("nella".into()),
                     ..Default::default()
                 }),
+                icon: window_icon(),
+                app_id: Some(APP_ID.into()),
                 ..Default::default()
             };
             match open_store() {
