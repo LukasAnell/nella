@@ -1,6 +1,7 @@
-//! The settings dialog: the theme, the Gemini API key and model name, the
-//! review options, and the notice about what Google does with free-tier
-//! requests. The values and the file they are stored in are
+//! The settings dialog, in three sections: Appearance (theme, links, the
+//! performance overlay), Reviews (paste, timer, retention, study cap) and
+//! Gemini (API key, model name, and the notice about what Google does with
+//! free-tier requests). The values and the file they are stored in are
 //! `nella_core::settings`; this module is the dialog and the lookup Generate
 //! uses.
 
@@ -78,6 +79,38 @@ const KEY_VAR: &str = "GEMINI_API_KEY";
 /// Environment variable with the Gemini model name: used when Settings has
 /// none.
 const MODEL_VAR: &str = "NELLA_GEMINI_MODEL";
+
+/// A group of radio buttons for `state`: `options` are the values and their
+/// labels, and a click sets the value and redraws (the dialog is rebuilt on a
+/// redraw).
+fn choice<T: Copy + PartialEq + 'static>(
+    group: RadioGroup,
+    options: &'static [(T, &'static str)],
+    state: &Rc<Cell<T>>,
+) -> RadioGroup {
+    let selected = options.iter().position(|(value, _)| *value == state.get());
+    let state = state.clone();
+    group
+        .children(options.iter().map(|(_, label)| *label))
+        .selected_index(selected)
+        .on_click(move |ix, window, _| {
+            state.set(options[*ix].0);
+            window.refresh();
+        })
+}
+
+/// A checkbox for `state`; a click sets it and redraws.
+fn check(id: &'static str, label: &'static str, state: &Rc<Cell<bool>>) -> Checkbox {
+    let checked = state.get();
+    let state = state.clone();
+    Checkbox::new(id)
+        .label(label)
+        .checked(checked)
+        .on_click(move |checked, window, _| {
+            state.set(*checked);
+            window.refresh();
+        })
+}
 
 /// The value of an environment variable, if it is set and not blank.
 fn env_value(name: &str) -> Option<String> {
@@ -297,172 +330,120 @@ impl Editor {
 
         let location = match &self.settings_path {
             Some(path) => format!(
-                "Saved as plain text in {}, readable only by your user account.",
+                "Settings are saved as plain text in {}, readable only by your user account.",
                 path.display()
             ),
             None => "There is no settings folder, so settings can't be saved.".to_string(),
         };
         let from_environment = format!(
-            "A field left empty falls back to the {KEY_VAR} / {MODEL_VAR} environment variable."
+            "An empty key or model falls back to the {KEY_VAR} / {MODEL_VAR} environment variable."
         );
         let editor = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let muted = cx.theme().muted_foreground;
-            let note = move |text: String| div().text_sm().text_color(muted).child(text);
+            let (muted, line) = (cx.theme().muted_foreground, cx.theme().border);
+            let note = move |text: &str| div().text_sm().text_color(muted).child(text.to_string());
+            let heading = |text: &'static str| {
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(text)
+            };
+            let divider = move || div().h(px(1.)).w_full().bg(line);
             let (fields_for_ok, editor) = (fields.clone(), editor.clone());
-            let paste_state = fields.allow_paste.clone();
-            let theme_state = fields.theme.clone();
-            let link_state = fields.link_style.clone();
-            let ends_state = fields.link_ends.clone();
-            let overlay_state = fields.performance_overlay.clone();
             dialog
                 .title("Settings")
                 .w(px(520.))
                 .child(
                     v_flex()
-                        .gap_2()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Theme"))
+                        .gap_4()
                         .child(
-                            RadioGroup::vertical("theme")
-                                .children(THEMES.map(|(_, label)| label))
-                                .selected_index(
-                                    THEMES
-                                        .iter()
-                                        .position(|(theme, _)| *theme == theme_state.get()),
-                                )
-                                .on_click({
-                                    let theme_state = theme_state.clone();
-                                    move |ix, window, _| {
-                                        theme_state.set(THEMES[*ix].0);
-                                        // The dialog is rebuilt on a redraw.
-                                        window.refresh();
-                                    }
-                                }),
+                            v_flex()
+                                .gap_2()
+                                .child(heading("Appearance"))
+                                .child(div().child("Theme"))
+                                .child(choice(
+                                    RadioGroup::vertical("theme"),
+                                    &THEMES,
+                                    &fields.theme,
+                                ))
+                                .child(div().child("Link shape"))
+                                .child(choice(
+                                    RadioGroup::horizontal("link-style"),
+                                    &LINK_STYLES,
+                                    &fields.link_style,
+                                ))
+                                .child(div().child("Where links meet a concept"))
+                                .child(choice(
+                                    RadioGroup::vertical("link-ends"),
+                                    &LINK_ENDS,
+                                    &fields.link_ends,
+                                ))
+                                .child(check(
+                                    "performance-overlay",
+                                    "Show the performance overlay",
+                                    &fields.performance_overlay,
+                                ))
+                                .child(note("Frame time and counts over the map. Off by default.")),
                         )
-                        .child(note("Applied when you save.".to_string()))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Links"))
+                        .child(divider())
                         .child(
-                            RadioGroup::horizontal("link-style")
-                                .children(LINK_STYLES.map(|(_, label)| label))
-                                .selected_index(
-                                    LINK_STYLES
-                                        .iter()
-                                        .position(|(style, _)| *style == link_state.get()),
-                                )
-                                .on_click({
-                                    let link_state = link_state.clone();
-                                    move |ix, window, _| {
-                                        link_state.set(LINK_STYLES[*ix].0);
-                                        // The dialog is rebuilt on a redraw.
-                                        window.refresh();
-                                    }
-                                }),
+                            v_flex()
+                                .gap_2()
+                                .child(heading("Reviews"))
+                                .child(check(
+                                    "allow-paste",
+                                    "Allow pasting into review answers",
+                                    &fields.allow_paste,
+                                ))
+                                .child(note(
+                                    "Off by default: a review is meant to come from memory.",
+                                ))
+                                .child(div().child("Review timer (minutes)"))
+                                .child(Input::new(&fields.timer))
+                                .child(note(&format!(
+                                    "Empty or 0 for no timer, up to {MAX_TIMER_MINUTES}. At zero \
+                                     it says time is up and nothing else happens."
+                                )))
+                                .child(div().child("Retention (percent)"))
+                                .child(Input::new(&fields.retention))
+                                .child(note(&format!(
+                                    "{MIN_RETENTION_PERCENT} to {MAX_RETENTION_PERCENT}, empty for \
+                                     90. Higher means more frequent reviews. Changing it moves \
+                                     every due date; no review is lost."
+                                )))
+                                .child(div().child("New concepts per study session"))
+                                .child(Input::new(&fields.new_per_session))
+                                .child(note(&format!(
+                                    "0 to {MAX_NEW_PER_SESSION}; 0 for none, empty for \
+                                     {DEFAULT_NEW_PER_SESSION}."
+                                ))),
                         )
+                        .child(divider())
                         .child(
-                            RadioGroup::vertical("link-ends")
-                                .children(LINK_ENDS.map(|(_, label)| label))
-                                .selected_index(
-                                    LINK_ENDS
-                                        .iter()
-                                        .position(|(ends, _)| *ends == ends_state.get()),
-                                )
-                                .on_click({
-                                    let ends_state = ends_state.clone();
-                                    move |ix, window, _| {
-                                        ends_state.set(LINK_ENDS[*ix].0);
-                                        // The dialog is rebuilt on a redraw.
-                                        window.refresh();
-                                    }
-                                }),
+                            v_flex()
+                                .gap_2()
+                                .child(heading("Gemini"))
+                                .child(div().child("API key"))
+                                .child(Input::new(&fields.key).mask_toggle())
+                                .child(div().child("Model name"))
+                                .child(Input::new(&fields.model))
+                                .child(note(&from_environment))
+                                .child(note(
+                                    "Generate sends the concept's title, the map's name and its \
+                                     prerequisites' titles to Google. Grade with AI also sends \
+                                     your answer, the reference and the key points. On Google's \
+                                     free tier, Google may use what you send to improve its \
+                                     products; on the paid tier it does not. Check Google's \
+                                     current terms for your key.",
+                                )),
                         )
-                        .child(note(
-                            "The shape of a link, and which sides of a concept it may use."
-                                .to_string(),
-                        ))
+                        .child(divider())
                         .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Gemini API key"),
-                        )
-                        .child(Input::new(&fields.key).mask_toggle())
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Gemini model name"),
-                        )
-                        .child(Input::new(&fields.model))
-                        .child(note(location.clone()))
-                        .child(note(from_environment.clone()))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Reviews"))
-                        .child(
-                            Checkbox::new("allow-paste")
-                                .label("Allow pasting into review answers")
-                                .checked(paste_state.get())
-                                .on_click({
-                                    let paste_state = paste_state.clone();
-                                    move |checked, window, _| {
-                                        paste_state.set(*checked);
-                                        // The dialog is rebuilt on a redraw.
-                                        window.refresh();
-                                    }
-                                }),
-                        )
-                        .child(note(
-                            "Off by default: a review is meant to come from memory, so pasting \
-                             into the answer box does nothing."
-                                .to_string(),
-                        ))
-                        .child(div().child("Review timer (minutes)"))
-                        .child(Input::new(&fields.timer))
-                        .child(note(format!(
-                            "Counts down while you explain (up to {MAX_TIMER_MINUTES}). At zero \
-                             it says time is up and nothing else happens."
-                        )))
-                        .child(div().child("Retention (percent)"))
-                        .child(Input::new(&fields.retention))
-                        .child(note(format!(
-                            "How likely you should still remember a concept when it comes due, \
-                             from {MIN_RETENTION_PERCENT} to {MAX_RETENTION_PERCENT}. Higher \
-                             means more frequent reviews. Changing it moves every due date; no \
-                             review is lost."
-                        )))
-                        .child(div().child("New concepts per study session"))
-                        .child(Input::new(&fields.new_per_session))
-                        .child(note(format!(
-                            "How many concepts you have never reviewed a study session takes, \
-                             from 0 to {MAX_NEW_PER_SESSION}. 0 means none; empty means the \
-                             default."
-                        )))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Performance"))
-                        .child(
-                            Checkbox::new("performance-overlay")
-                                .label("Show the performance overlay")
-                                .checked(overlay_state.get())
-                                .on_click({
-                                    let overlay_state = overlay_state.clone();
-                                    move |checked, window, _| {
-                                        overlay_state.set(*checked);
-                                        // The dialog is rebuilt on a redraw.
-                                        window.refresh();
-                                    }
-                                }),
-                        )
-                        .child(note(
-                            "A small box over the map with the frame time and how much is \
-                             drawn. Off by default; it costs nothing while off."
-                                .to_string(),
-                        ))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Free tier"))
-                        .child(note(
-                            "Generate sends the concept's title, the map's name and its \
-                             prerequisites' titles to Google. \"Grade with AI\" in a review also \
-                             sends your typed answer, the reference and the key points. On \
-                             Google's free tier, Google may use what you send to improve its \
-                             products; on the paid tier it does not. Check Google's current \
-                             terms for your key."
-                                .to_string(),
-                        ))
-                        .child(note(format!("nella {}", env!("CARGO_PKG_VERSION")))),
+                            v_flex()
+                                .gap_1()
+                                .child(note(&location))
+                                .child(note(&format!("nella {}", env!("CARGO_PKG_VERSION")))),
+                        ),
                 )
                 .footer(
                     DialogFooter::new()
