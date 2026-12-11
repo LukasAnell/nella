@@ -38,6 +38,7 @@ mod history;
 mod related;
 mod review;
 mod settings;
+mod stats;
 
 use detail::Detail;
 use files::ExportFormat;
@@ -1469,6 +1470,7 @@ impl Editor {
                     .child(div().text_sm().text_color(muted).child(summary))
                     .child(div().flex_1())
                     .child(self.due_button(open, cx))
+                    .child(self.stats_button(cx))
                     .child(
                         Button::new("undo")
                             .ghost()

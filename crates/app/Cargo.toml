@@ -14,6 +14,8 @@ dirs = "6"
 gpui-kit = "=0.13.0"
 # LaTeX in markdown text (`src/math.rs`; `examples/spike3.rs` is the spike).
 image = "0.25"
+# The local UTC offset, for "reviews per day" and streaks (`src/editor/stats.rs`).
+jiff = "1.1"
 nella-ai = { path = "../ai" }
 nella-core = { path = "../core" }
 ratex-layout = "0.1"
