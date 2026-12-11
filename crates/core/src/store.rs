@@ -541,6 +541,23 @@ impl Store {
             ("edges", graph.edges().iter().map(|e| e.id).collect()),
         ];
         for (table, ids) in tables {
+            if self.any_id_stored(table, &ids)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether any of `ids` is the `id` of a row of `table` (a fixed name,
+    /// not user input). A lookup per ID took about 7 µs, 250 ms for a map of
+    /// 14,800 concepts; reading the stored IDs once and checking them in
+    /// memory is much cheaper per row. So a few IDs (a small import into a
+    /// big database) are looked up one by one, and many are checked against
+    /// a single read of the table.
+    fn any_id_stored(&self, table: &str, ids: &[Uuid]) -> Result<bool, StoreError> {
+        /// Up to this many IDs, one lookup each.
+        const LOOK_UP_UP_TO: usize = 500;
+        if ids.len() <= LOOK_UP_UP_TO {
             let mut stmt = self.conn.prepare(&format!(
                 "SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)"
             ))?;
@@ -548,6 +565,15 @@ impl Store {
                 if stmt.query_row(params![id.as_bytes()], |row| row.get::<_, bool>(0))? {
                     return Ok(true);
                 }
+            }
+            return Ok(false);
+        }
+        let wanted: HashSet<Uuid> = ids.iter().copied().collect();
+        let mut stmt = self.conn.prepare(&format!("SELECT id FROM {table}"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if wanted.contains(&uuid(row, 0)?) {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -557,29 +583,15 @@ impl Store {
     /// Check this too before [`import_map`](Self::import_map): a review
     /// whose ID is taken can't be added.
     pub fn uses_any_review_id(&self, reviews: &[Review]) -> Result<bool, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT EXISTS(SELECT 1 FROM reviews WHERE id = ?1)")?;
-        for review in reviews {
-            if stmt.query_row(params![review.id.as_bytes()], |row| row.get::<_, bool>(0))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let ids: Vec<Uuid> = reviews.iter().map(|r| r.id).collect();
+        self.any_id_stored("reviews", &ids)
     }
 
     /// Whether any of `answers` has an ID that is already in the database.
     /// Check this too before [`import_map`](Self::import_map).
     pub fn uses_any_card_answer_id(&self, answers: &[CardAnswer]) -> Result<bool, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT EXISTS(SELECT 1 FROM card_answers WHERE id = ?1)")?;
-        for answer in answers {
-            if stmt.query_row(params![answer.id.as_bytes()], |row| row.get::<_, bool>(0))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let ids: Vec<Uuid> = answers.iter().map(|a| a.id).collect();
+        self.any_id_stored("card_answers", &ids)
     }
 
     /// Saves a map that came from outside together with its review history
@@ -952,6 +964,27 @@ mod tests {
         let taken_link =
             MapGraph::from_parts(copy.map().clone(), copy.nodes().to_vec(), edges).unwrap();
         assert!(store.uses_any_id(&taken_link).unwrap());
+    }
+
+    #[test]
+    fn uses_any_id_also_works_for_a_map_with_many_concepts() {
+        // More IDs than `any_id_stored` looks up one by one, so it reads the table.
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = MapGraph::new("Big");
+        for i in 0..600 {
+            g.add_node(format!("Concept {i}"), i as f32, 0.);
+        }
+        assert!(!store.uses_any_id(&g).unwrap());
+        store.save_map(&g).unwrap();
+        assert!(store.uses_any_id(&g).unwrap());
+        // A copy shares no IDs.
+        let copy = g.duplicate("Copy");
+        assert!(!store.uses_any_id(&copy).unwrap());
+        // All new IDs except one concept's, in the middle.
+        let mut nodes = copy.nodes().to_vec();
+        nodes[300].id = g.nodes()[300].id;
+        let one_taken = MapGraph::from_parts(copy.map().clone(), nodes, Vec::new()).unwrap();
+        assert!(store.uses_any_id(&one_taken).unwrap());
     }
 
     #[test]
