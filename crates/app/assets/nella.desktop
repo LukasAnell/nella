@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=nella
+GenericName=Study app
+Comment=Explain concepts from memory and track them as a skill tree
+Exec=nella
+Icon=nella
+Terminal=false
+Categories=Education;
+StartupWMClass=nella

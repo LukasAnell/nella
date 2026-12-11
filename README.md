@@ -20,6 +20,13 @@ Builds for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon) are on the
 
 They are early previews. Only the Linux build has been run by the author, and the Windows and macOS builds are unsigned, so SmartScreen and Gatekeeper will warn. On Linux you need the Wayland or X11, Vulkan and fontconfig libraries.
 
+To get a launcher entry on Linux, put `nella` on your `PATH` and copy the desktop file and icon from `crates/app/assets`:
+
+```sh
+install -Dm644 crates/app/assets/nella.desktop ~/.local/share/applications/nella.desktop
+install -Dm644 crates/app/assets/icon.png ~/.local/share/icons/hicolor/256x256/apps/nella.png
+```
+
 Your maps live in a SQLite file and your settings in a JSON file:
 
 | OS      | Maps                                       | Settings                              |
