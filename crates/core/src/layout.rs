@@ -209,6 +209,9 @@ pub enum Arrangement {
     /// Like [`Arrangement::Radial`] but every layer is exactly one ring,
     /// however wide: easy to read, and very large for a wide layer.
     RadialSpread,
+    /// All concepts in reading order (prerequisites first) along a spiral
+    /// that starts in the middle: compact, with no gaps for layers.
+    Spiral,
     /// All concepts in reading order (prerequisites first) in a block about
     /// twice as wide as tall, with no gaps for layers.
     Grid,
@@ -216,7 +219,7 @@ pub enum Arrangement {
 
 impl Arrangement {
     /// Every arrangement, in the order a menu lists them.
-    pub const ALL: [Arrangement; 8] = [
+    pub const ALL: [Arrangement; 9] = [
         Arrangement::TopDown,
         Arrangement::BottomUp,
         Arrangement::LeftToRight,
@@ -224,6 +227,7 @@ impl Arrangement {
         Arrangement::Outline,
         Arrangement::Radial,
         Arrangement::RadialSpread,
+        Arrangement::Spiral,
         Arrangement::Grid,
     ];
 }
@@ -263,6 +267,7 @@ pub fn arrange(
         Arrangement::Outline => outline(node_count, edges, spacing),
         Arrangement::Radial => radial(node_count, edges, spacing, false),
         Arrangement::RadialSpread => radial(node_count, edges, spacing, true),
+        Arrangement::Spiral => spiral(node_count, edges, spacing),
         Arrangement::Grid => grid(node_count, edges, spacing),
     }
 }
@@ -544,6 +549,52 @@ fn outline(
             (k / rows) as f32 * column_width + depth[n] as f32 * indent,
             (k % rows) as f32 * row_step,
         );
+    }
+    Ok(positions)
+}
+
+/// How far apart the turns of the spiral are, in steps (centre distances at
+/// which two boxes never touch). Tried for 2 to 400, 1,000 and 3,000 nodes.
+const SPIRAL_TURN: f32 = 1.25;
+
+/// Reading order (as in [`grid`]) along an Archimedean spiral: the first node
+/// in the middle, each next one the first point of the spiral at least a step
+/// away from the one before.
+fn spiral(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    let Layers { layers, unlinked } = layered(node_count, edges)?;
+    let step = spacing.node_width + spacing.gap_x;
+    let growth = SPIRAL_TURN * step / TAU;
+    // The point of the spiral at angle `theta`: the radius grows with it.
+    let point = |theta: f32| (growth * theta * theta.cos(), growth * theta * theta.sin());
+    let mut positions = vec![(0., 0.); node_count];
+    let mut theta = 0f32;
+    for (k, n) in layers.into_iter().flatten().chain(unlinked).enumerate() {
+        if k > 0 {
+            // About a step along the curve; a little more until the straight
+            // distance is a step too.
+            let here = point(theta);
+            let mut turn = step / (growth * theta).max(step);
+            while turn < TAU {
+                let there = point(theta + turn);
+                if (there.0 - here.0).hypot(there.1 - here.1) >= step {
+                    break;
+                }
+                turn *= 1.05;
+            }
+            theta += turn;
+        }
+        let (x, y) = point(theta);
+        positions[n] = (x - spacing.node_width / 2., y - spacing.node_height / 2.);
+    }
+    // Move the picture so its top-left is at the origin.
+    let min_x = positions.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+    let min_y = positions.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+    for p in &mut positions {
+        *p = (p.0 - min_x, p.1 - min_y);
     }
     Ok(positions)
 }
@@ -1052,6 +1103,31 @@ mod tests {
         for n in (0..50).filter(|&n| !linked(n)) {
             assert!(pos[n].0 > tree_right, "unlinked node {n} at {:?}", pos[n]);
         }
+    }
+
+    #[test]
+    fn spiral_starts_in_the_middle_and_winds_outwards() {
+        let s = Spacing::default();
+        let step = s.node_width + s.gap_x;
+        // A chain is read in order: each concept is further from the first.
+        let edges: Vec<_> = (1..8).map(|i| (i - 1, i)).collect();
+        let pos = arrange(Arrangement::Spiral, 8, &edges, &s).unwrap();
+        let from_first = |n: usize| (pos[n].0 - pos[0].0).hypot(pos[n].1 - pos[0].1);
+        assert!(from_first(1) >= step - 0.01, "{}", from_first(1));
+        for n in 2..8 {
+            assert!(from_first(n) > from_first(n - 1), "node {n}");
+        }
+    }
+
+    #[test]
+    fn spiral_stays_compact() {
+        let s = Spacing::default();
+        let edges = sample_dag(300, 30);
+        let pos = arrange(Arrangement::Spiral, 300, &edges, &s).unwrap();
+        let width = pos.iter().map(|p| p.0).fold(0., f32::max) + s.node_width;
+        let height = pos.iter().map(|p| p.1).fold(0., f32::max) + s.node_height;
+        // 300 nodes at about 1.25 steps squared each: a block near 3,500 units.
+        assert!(width < 4_500. && height < 4_500., "{width} x {height}");
     }
 
     #[test]
