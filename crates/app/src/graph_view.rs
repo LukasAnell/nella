@@ -383,27 +383,45 @@ pub struct LinkOptions {
 /// prerequisite at `from` to the dependent at `to` (top-left corners); the
 /// last point is the arrow tip. Every style joins the nearest allowed sides.
 fn link_path(options: LinkOptions, from: Pos, to: Pos) -> Vec<Pos> {
+    link_path_steps(options, from, to, CURVE_STEPS)
+}
+
+/// [`link_path`] with a curved link cut into `steps` straight pieces, so a
+/// link that is small on screen can have fewer (see [`curve_steps`]). Straight
+/// and boxy links have no use for it.
+fn link_path_steps(options: LinkOptions, from: Pos, to: Pos, steps: usize) -> Vec<Pos> {
     let (a, b) = anchors(options.ends, from, to);
     match options.style {
         LinkStyle::Straight => vec![a.0, b.0],
-        LinkStyle::Curved => curve(a, b),
+        LinkStyle::Curved => curve(a, b, steps),
         LinkStyle::Boxy => boxy(a, b).unwrap_or_else(|| vec![a.0, b.0]),
     }
 }
 
-/// Straight pieces a curved link is split into.
+/// Straight pieces a curved link is split into, at most.
 const CURVE_STEPS: usize = 32;
+/// ... and at least.
+const MIN_CURVE_STEPS: usize = 8;
+/// A curved link gets a piece for about every this many pixels of its length.
+const CURVE_PIECE_PX: f32 = 12.;
+
+/// How many pieces to cut a curved link into when its ends are `length` graph
+/// units apart at `zoom`: every piece stays short enough on screen to look
+/// smooth, and a link that is small on screen doesn't pay for 32 of them.
+fn curve_steps(length: f32, zoom: f32) -> usize {
+    ((length * zoom / CURVE_PIECE_PX).ceil() as usize).clamp(MIN_CURVE_STEPS, CURVE_STEPS)
+}
 
 /// A smooth curve from `a` to `b` that leaves and enters at right angles to
-/// their sides.
-fn curve((a, side_a): (Pos, Side), (b, side_b): (Pos, Side)) -> Vec<Pos> {
+/// their sides, cut into `steps` straight pieces.
+fn curve((a, side_a): (Pos, Side), (b, side_b): (Pos, Side), steps: usize) -> Vec<Pos> {
     let reach = (distance2(a, b).sqrt() * 0.4).max(20.);
     let (out_a, out_b) = (side_a.outward(), side_b.outward());
     let control_a = (a.0 + out_a.0 * reach, a.1 + out_a.1 * reach);
     let control_b = (b.0 + out_b.0 * reach, b.1 + out_b.1 * reach);
-    (0..=CURVE_STEPS)
+    (0..=steps)
         .map(|i| {
-            let t = i as f32 / CURVE_STEPS as f32;
+            let t = i as f32 / steps as f32;
             let u = 1. - t;
             let (w0, w1, w2, w3) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
             (
@@ -908,7 +926,9 @@ impl Scene {
             let path = if kind == EdgeKind::Related {
                 vec![node_center(ax, ay), node_center(bx, by)]
             } else {
-                link_path(self.options, (ax, ay), (bx, by))
+                let length = distance2((ax, ay), (bx, by)).sqrt();
+                let steps = curve_steps(length, z);
+                link_path_steps(self.options, (ax, ay), (bx, by), steps)
             };
             if !path_in_view(visible, &path) {
                 continue;
@@ -1170,8 +1190,9 @@ mod tests {
     // `gpui_kit::*`), which then takes the place of `#[test]`.
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
-        NODE_W, Pos, Side, Viewport, anchors, dash_pattern, fade, handle_at, link_gesture,
-        link_in_view, link_path, node_in_view, path_in_view, split_arrow, tint_color,
+        NODE_W, Pos, Side, Viewport, anchors, curve_steps, dash_pattern, fade, handle_at,
+        link_gesture, link_in_view, link_path, link_path_steps, node_in_view, path_in_view,
+        split_arrow, tint_color,
     };
     use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
@@ -1536,5 +1557,26 @@ mod tests {
         // Below that they grow in graph units, so they stay 6 and 4 pixels.
         assert_eq!(dash_pattern(0.5), (12., 8.));
         assert_eq!(dash_pattern(0.25), (24., 16.));
+    }
+
+    #[test]
+    fn a_curve_cut_into_fewer_pieces_keeps_its_ends() {
+        let options = LinkOptions {
+            style: LinkStyle::Curved,
+            ends: LinkEnds::Anywhere,
+        };
+        let full = link_path(options, (0., 0.), (300., 200.));
+        let few = link_path_steps(options, (0., 0.), (300., 200.), 8);
+        assert_eq!((full.len(), few.len()), (33, 9));
+        assert!(same(full[0], few[0]));
+        assert!(same(full[32], few[8]));
+    }
+
+    #[test]
+    fn a_curve_gets_a_piece_per_twelve_pixels_between_eight_and_thirty_two() {
+        assert_eq!(curve_steps(300., 0.25), 8);
+        assert_eq!(curve_steps(300., 1.), 25);
+        assert_eq!(curve_steps(300., 3.), 32);
+        assert_eq!(curve_steps(10., 1.), 8);
     }
 }
