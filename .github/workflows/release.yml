@@ -41,7 +41,7 @@ jobs:
           - name: macos-arm64
             os: macos-latest
             bin: nella
-            pack: tar
+            pack: app
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -85,13 +85,47 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist/nella
-          cp "target/release/${{ matrix.bin }}" LICENSE README.md dist/nella/
           cd dist
-          if [ "${{ matrix.pack }}" = zip ]; then
-            7z a -tzip "nella-${{ matrix.name }}.zip" nella
+          if [ "${{ matrix.pack }}" = app ]; then
+            # A macOS app bundle: double-clicking it starts nella without a
+            # Terminal window.
+            version=$(grep -m1 '^version' ../crates/app/Cargo.toml | cut -d'"' -f2)
+            bundle=nella/nella.app
+            mkdir -p "$bundle/Contents/MacOS"
+            cp "../target/release/${{ matrix.bin }}" "$bundle/Contents/MacOS/nella"
+            cat > "$bundle/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>nella</string>
+            <key>CFBundleDisplayName</key><string>nella</string>
+            <key>CFBundleIdentifier</key><string>io.github.lukasanell.nella</string>
+            <key>CFBundleExecutable</key><string>nella</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>LSApplicationCategoryType</key><string>public.app-category.education</string>
+          </dict>
+          </plist>
+          PLIST
+            # Ad-hoc signature (no certificate): Apple silicon refuses code
+            # that carries none. It is not a developer signature, so
+            # Gatekeeper still warns.
+            codesign --force --deep --sign - "$bundle"
+            cp ../LICENSE ../README.md nella/
+            # ditto keeps the executable bit and the signature intact.
+            ditto -c -k --keepParent nella "nella-${{ matrix.name }}.zip"
           else
-            # A tar archive keeps the executable bit; a workflow artifact zip would not.
-            tar -czf "nella-${{ matrix.name }}.tar.gz" nella
+            cp "../target/release/${{ matrix.bin }}" ../LICENSE ../README.md nella/
+            if [ "${{ matrix.pack }}" = zip ]; then
+              7z a -tzip "nella-${{ matrix.name }}.zip" nella
+            else
+              # A tar archive keeps the executable bit; a workflow artifact zip would not.
+              tar -czf "nella-${{ matrix.name }}.tar.gz" nella
+            fi
           fi
           rm -r nella
 
