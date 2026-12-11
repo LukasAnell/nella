@@ -697,6 +697,118 @@ impl Colors {
     }
 }
 
+/// How many links go into one path, at most.
+const LINKS_PER_PATH: usize = 128;
+
+/// The corners of an arrowhead whose tip is at `tip` and which points along
+/// the unit vector `(ux, uy)`: the tip, then the two back corners, 5 units
+/// either side of the line. They always run the same way round, so two heads
+/// that overlap in one path add up instead of cancelling out.
+fn head_corners(tip: Pos, (ux, uy): Pos) -> [Pos; 3] {
+    let base = (tip.0 - ux * ARROW, tip.1 - uy * ARROW);
+    let (sx, sy) = (-uy * 5., ux * 5.);
+    [tip, (base.0 + sx, base.1 + sy), (base.0 - sx, base.1 - sy)]
+}
+
+/// Links of one color and width, painted as a few big paths. Building and
+/// painting a path costs about the same however short it is, so a path for
+/// each of a thousand links made up most of a frame on a big map.
+struct Batch {
+    view: Viewport,
+    origin: Point<Pixels>,
+    /// Stroke width in graph units.
+    width: f32,
+    lines: PathBuilder,
+    heads: PathBuilder,
+    has_lines: bool,
+    has_heads: bool,
+    links: usize,
+}
+
+impl Batch {
+    fn new(view: Viewport, origin: Point<Pixels>, width: f32) -> Self {
+        Self {
+            view,
+            origin,
+            width,
+            lines: PathBuilder::stroke(px(width * view.zoom)),
+            heads: PathBuilder::fill(),
+            has_lines: false,
+            has_heads: false,
+            links: 0,
+        }
+    }
+
+    /// A requires-link along `path` (graph space) with an arrowhead at its
+    /// last point, pointing the way the path's last piece runs.
+    fn add_link(&mut self, path: &[Pos]) {
+        let Some((line, tip, direction)) = split_arrow(path) else {
+            return;
+        };
+        let (view, origin) = (self.view, self.origin);
+
+        if let Some((&first, rest)) = line.split_first()
+            && !rest.is_empty()
+        {
+            self.lines.move_to(view.to_screen(origin, first));
+            for &point in rest {
+                self.lines.line_to(view.to_screen(origin, point));
+            }
+            self.has_lines = true;
+        }
+
+        let [tip, left, right] = head_corners(tip, direction);
+        self.heads.move_to(view.to_screen(origin, tip));
+        self.heads.line_to(view.to_screen(origin, left));
+        self.heads.line_to(view.to_screen(origin, right));
+        self.heads.close();
+        self.has_heads = true;
+        self.links += 1;
+    }
+
+    /// A related link: a dashed straight line between two points in graph
+    /// space, without an arrowhead.
+    fn add_dashes(&mut self, (from, to): (Pos, Pos)) {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length <= f32::EPSILON {
+            return;
+        }
+        let at = |d: f32| (from.0 + dx * d / length, from.1 + dy * d / length);
+        let (view, origin) = (self.view, self.origin);
+        let (dash, gap) = dash_pattern(view.zoom);
+        let mut start = 0.;
+        while start < length {
+            let end = (start + dash).min(length);
+            self.lines.move_to(view.to_screen(origin, at(start)));
+            self.lines.line_to(view.to_screen(origin, at(end)));
+            start += dash + gap;
+        }
+        self.has_lines = true;
+        self.links += 1;
+    }
+
+    fn is_full(&self) -> bool {
+        self.links >= LINKS_PER_PATH
+    }
+
+    /// Paints what was added in `color`, then starts again empty.
+    fn paint(&mut self, color: Hsla, window: &mut Window) {
+        let empty = Self::new(self.view, self.origin, self.width);
+        let done = std::mem::replace(self, empty);
+        if done.has_lines
+            && let Ok(path) = done.lines.build()
+        {
+            window.paint_path(path, color);
+        }
+        if done.has_heads
+            && let Ok(path) = done.heads.build()
+        {
+            window.paint_path(path, color);
+        }
+    }
+}
+
 /// A [`LinkPreview`] with nodes as indices into [`Scene::positions`].
 struct ScenePreview {
     kind: EdgeKind,
@@ -838,35 +950,9 @@ impl Scene {
         width: f32,
         window: &mut Window,
     ) {
-        let view = self.viewport;
-        let Some((line, tip, (ux, uy))) = split_arrow(path) else {
-            return;
-        };
-
-        if let Some((&first, rest)) = line.split_first()
-            && !rest.is_empty()
-        {
-            let mut stroke = PathBuilder::stroke(px(width * view.zoom));
-            stroke.move_to(view.to_screen(origin, first));
-            for &point in rest {
-                stroke.line_to(view.to_screen(origin, point));
-            }
-            if let Ok(path) = stroke.build() {
-                window.paint_path(path, color);
-            }
-        }
-
-        // The head's two back corners sit 5 units either side of the line.
-        let base = (tip.0 - ux * ARROW, tip.1 - uy * ARROW);
-        let (sx, sy) = (-uy * 5., ux * 5.);
-        let mut head = PathBuilder::fill();
-        head.move_to(view.to_screen(origin, tip));
-        head.line_to(view.to_screen(origin, (base.0 + sx, base.1 + sy)));
-        head.line_to(view.to_screen(origin, (base.0 - sx, base.1 - sy)));
-        head.close();
-        if let Ok(path) = head.build() {
-            window.paint_path(path, color);
-        }
+        let mut batch = Batch::new(self.viewport, origin, width);
+        batch.add_link(path);
+        batch.paint(color, window);
     }
 
     /// A related link: a dashed straight line between two points in graph
@@ -874,33 +960,14 @@ impl Scene {
     fn paint_dashed(
         &self,
         origin: Point<Pixels>,
-        (from, to): (Pos, Pos),
+        ends: (Pos, Pos),
         color: Hsla,
         width: f32,
         window: &mut Window,
     ) {
-        let view = self.viewport;
-        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-        let length = (dx * dx + dy * dy).sqrt();
-        if length <= f32::EPSILON {
-            return;
-        }
-        let at = |d: f32| (from.0 + dx * d / length, from.1 + dy * d / length);
-        // All the dashes are pieces of one path: building and painting a
-        // path of its own for each dash cost most of a frame on a map with
-        // many related links.
-        let (dash, gap) = dash_pattern(view.zoom);
-        let mut dashes = PathBuilder::stroke(px(width * view.zoom));
-        let mut start = 0.;
-        while start < length {
-            let end = (start + dash).min(length);
-            dashes.move_to(view.to_screen(origin, at(start)));
-            dashes.line_to(view.to_screen(origin, at(end)));
-            start += dash + gap;
-        }
-        if let Ok(path) = dashes.build() {
-            window.paint_path(path, color);
-        }
+        let mut batch = Batch::new(self.viewport, origin, width);
+        batch.add_dashes(ends);
+        batch.paint(color, window);
     }
 
     /// Paints links, then nodes on top, then the selection box, a link
@@ -914,6 +981,10 @@ impl Scene {
         // concepts, most of it is off screen once zoomed in.
         let canvas = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let visible = view.visible(canvas);
+        // Links the pointer or the selection touches stand out and are painted
+        // last, one by one; the others go into a few big paths.
+        let mut ordinary = Batch::new(*view, origin, 1.25);
+        let mut highlighted: Vec<(Vec<Pos>, EdgeKind, Hsla, f32)> = Vec::new();
 
         for (k, &(a, b, kind)) in self.edges.iter().enumerate() {
             let (ax, ay) = self.positions[a];
@@ -933,13 +1004,28 @@ impl Scene {
             if !path_in_view(visible, &path) {
                 continue;
             }
-            let (color, width) = if self.selected_link == Some(k) {
-                (self.colors.accent, 3.)
+            let highlight = if self.selected_link == Some(k) {
+                Some((self.colors.accent, 3.))
             } else if active(a) || active(b) {
-                (self.colors.accent, 2.)
+                Some((self.colors.accent, 2.))
             } else {
-                (self.colors.edge, 1.25)
+                None
             };
+            if let Some((color, width)) = highlight {
+                highlighted.push((path, kind, color, width));
+                continue;
+            }
+            if kind == EdgeKind::Related {
+                ordinary.add_dashes((path[0], path[1]));
+            } else {
+                ordinary.add_link(&path);
+            }
+            if ordinary.is_full() {
+                ordinary.paint(self.colors.edge, window);
+            }
+        }
+        ordinary.paint(self.colors.edge, window);
+        for (path, kind, color, width) in highlighted {
             if kind == EdgeKind::Related {
                 self.paint_dashed(origin, (path[0], path[1]), color, width, window);
             } else {
@@ -1191,8 +1277,8 @@ mod tests {
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
         NODE_W, Pos, Side, Viewport, anchors, curve_steps, dash_pattern, fade, handle_at,
-        link_gesture, link_in_view, link_path, link_path_steps, node_in_view, path_in_view,
-        split_arrow, tint_color,
+        head_corners, link_gesture, link_in_view, link_path, link_path_steps, node_in_view,
+        path_in_view, split_arrow, tint_color,
     };
     use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
@@ -1578,5 +1664,24 @@ mod tests {
         assert_eq!(curve_steps(300., 1.), 25);
         assert_eq!(curve_steps(300., 3.), 32);
         assert_eq!(curve_steps(10., 1.), 8);
+    }
+
+    #[test]
+    fn every_arrowhead_runs_the_same_way_round_and_has_its_tip_where_asked() {
+        // Heads that overlap in one path must not cancel out, so whatever
+        // way the link points, its corners go round in the same direction.
+        for degrees in (0..360).step_by(15) {
+            let angle = (degrees as f32).to_radians();
+            let direction = (angle.cos(), angle.sin());
+            let tip = (100., 50.);
+            let [first, second, third] = head_corners(tip, direction);
+            assert_eq!(first, tip);
+            let (a, b) = (
+                (second.0 - first.0, second.1 - first.1),
+                (third.0 - first.0, third.1 - first.1),
+            );
+            let cross = a.0 * b.1 - a.1 * b.0;
+            assert!((cross - 80.).abs() < 1e-2, "{degrees} degrees: {cross}");
+        }
     }
 }
