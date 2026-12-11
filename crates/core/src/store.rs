@@ -584,15 +584,19 @@ impl Store {
         answers: &[CardAnswer],
     ) -> Result<(), StoreError> {
         self.save_map(graph)?;
-        let added = reviews
-            .iter()
-            .try_for_each(|review| self.add_review(review))
-            .and_then(|()| {
-                answers
-                    .iter()
-                    .try_for_each(|answer| self.add_card_answer(answer))
-            });
-        if let Err(e) = added {
+        // One transaction for all of them: SQLite waits for the disk at every
+        // commit, so a commit per review made a big import take minutes. If
+        // one fails, dropping `tx` rolls the others back.
+        let added = self.conn.transaction().and_then(|tx| {
+            for review in reviews {
+                insert_review(&tx, review)?;
+            }
+            for answer in answers {
+                insert_card_answer(&tx, answer)?;
+            }
+            tx.commit()
+        });
+        if let Err(e) = added.map_err(StoreError::from) {
             let _ = self.delete_map(graph.map().id);
             return Err(e);
         }
@@ -613,41 +617,7 @@ impl Store {
     /// unknown map is an error.
     pub fn add_review(&mut self, review: &Review) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO reviews
-                 (id, map_id, node_id, started, finished, answer, gave_up, rating, created, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                review.id.as_bytes(),
-                review.map_id.as_bytes(),
-                review.node_id.as_bytes(),
-                review.started,
-                review.finished,
-                review.answer,
-                review.gave_up,
-                review.rating,
-                review.created,
-                review.updated,
-            ],
-        )?;
-        for (position, mark) in review.marks.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO review_marks
-                     (review_id, position, key_point_id, text, mark, note, mixed_up_with)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    review.id.as_bytes(),
-                    position as i64,
-                    mark.key_point_id.as_bytes(),
-                    mark.text,
-                    mark.mark,
-                    mark.note,
-                    mark.mixed_up_with
-                        .as_ref()
-                        .map(|id| id.as_bytes().as_slice()),
-                ],
-            )?;
-        }
+        insert_review(&tx, review)?;
         tx.commit()?;
         Ok(())
     }
@@ -656,23 +626,7 @@ impl Store {
     /// afterwards, so this only inserts: a used ID, an unknown map or an
     /// unknown review is an error.
     pub fn add_card_answer(&self, answer: &CardAnswer) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO card_answers
-                 (id, map_id, node_id, review_id, key_point_id, answer, correct, answered, created)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                answer.id.as_bytes(),
-                answer.map_id.as_bytes(),
-                answer.node_id.as_bytes(),
-                answer.review_id.as_bytes(),
-                answer.key_point_id.as_bytes(),
-                answer.answer,
-                answer.correct,
-                answer.answered,
-                answer.created,
-            ],
-        )?;
-        Ok(())
+        insert_card_answer(&self.conn, answer).map_err(StoreError::from)
     }
 
     /// Every card answer of one map, newest first. Includes answers for
@@ -815,6 +769,68 @@ fn delete_missing_key_points(
     for id in stored.iter().filter(|id| !keep.contains(*id)) {
         delete.execute(params![id.as_bytes()])?;
     }
+    Ok(())
+}
+
+/// Inserts a review and its marks on `conn`, which should be inside a
+/// transaction (a `Transaction` derefs to a `Connection`).
+fn insert_review(conn: &Connection, review: &Review) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO reviews
+             (id, map_id, node_id, started, finished, answer, gave_up, rating, created, updated)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            review.id.as_bytes(),
+            review.map_id.as_bytes(),
+            review.node_id.as_bytes(),
+            review.started,
+            review.finished,
+            review.answer,
+            review.gave_up,
+            review.rating,
+            review.created,
+            review.updated,
+        ],
+    )?;
+    for (position, mark) in review.marks.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO review_marks
+                 (review_id, position, key_point_id, text, mark, note, mixed_up_with)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                review.id.as_bytes(),
+                position as i64,
+                mark.key_point_id.as_bytes(),
+                mark.text,
+                mark.mark,
+                mark.note,
+                mark.mixed_up_with
+                    .as_ref()
+                    .map(|id| id.as_bytes().as_slice()),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Inserts one card answer on `conn`.
+fn insert_card_answer(conn: &Connection, answer: &CardAnswer) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO card_answers
+             (id, map_id, node_id, review_id, key_point_id, answer, correct, answered, created)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            answer.id.as_bytes(),
+            answer.map_id.as_bytes(),
+            answer.node_id.as_bytes(),
+            answer.review_id.as_bytes(),
+            answer.key_point_id.as_bytes(),
+            answer.answer,
+            answer.correct,
+            answer.answered,
+            answer.created,
+        ],
+    )?;
     Ok(())
 }
 
