@@ -49,6 +49,19 @@ pub struct Card {
     pub reviews: u32,
 }
 
+impl Card {
+    /// FSRS stability: the days it takes for the chance of recalling the
+    /// concept to fall from 100 % to 90 %.
+    pub fn stability(&self) -> f32 {
+        self.memory.stability
+    }
+
+    /// FSRS difficulty, from 1 (easy) to 10 (hard).
+    pub fn difficulty(&self) -> f32 {
+        self.memory.difficulty
+    }
+}
+
 /// Whether a concept is up for review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -318,6 +331,20 @@ mod tests {
         assert_eq!(interval(0.1), interval(MIN_RETENTION));
         assert_eq!(interval(2.0), interval(MAX_RETENTION));
         assert_eq!(Scheduler::new().retention, DESIRED_RETENTION);
+    }
+
+    #[test]
+    fn a_card_reports_its_stability_and_difficulty() {
+        let id = Uuid::now_v7();
+        let first = card_of(&[review(id, 0, Rating::Good)]);
+        assert!(first.stability() > 0.);
+        assert!((1.0..=10.0).contains(&first.difficulty()));
+        // Remembering it after the wait makes the memory last longer.
+        let second = card_of(&[
+            review(id, 0, Rating::Good),
+            review(id, first.due, Rating::Good),
+        ]);
+        assert!(second.stability() > first.stability());
     }
 
     #[test]
