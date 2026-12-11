@@ -8,12 +8,13 @@
 //! function that groups by day takes the offset from UTC in minutes (east is
 //! positive) and the front end supplies it.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use uuid::Uuid;
 
-use crate::model::Millis;
-use crate::review::Review;
+use crate::model::{MapGraph, Millis};
+use crate::review::{Mark, Review, suggest_rating};
 use crate::schedule::{ConceptSchedule, Status};
 use crate::skill_tree::{Standing, State};
 
@@ -50,6 +51,8 @@ pub struct Overview {
     pub ratings: [usize; 4],
     /// Reviews where "I don't know where to start" was pressed.
     pub gave_up: usize,
+    /// Reviews that look replayed from another app (see [`is_replayed`]).
+    pub replayed: usize,
     /// Time from prompt to save, added up; each review counts at most
     /// [`MAX_REVIEW_MILLIS`]. Reviews imported from Anki carry the time
     /// Anki recorded for the card, which is a flip of one card, not an
@@ -99,6 +102,9 @@ pub fn overview(
         out.ratings[usize::from(review.rating.number()) - 1] += 1;
         if review.gave_up {
             out.gave_up += 1;
+        }
+        if is_replayed(review) {
+            out.replayed += 1;
         }
         out.time_spent += (review.finished - review.started).clamp(0, MAX_REVIEW_MILLIS);
         out.first_review = Some(
@@ -172,6 +178,193 @@ pub fn forecast(
     out
 }
 
+/// Whether a review looks replayed from another app rather than made in
+/// nella: nothing was typed, and it wasn't a give-up. The Anki converter
+/// writes reviews like this, with a mark on every key point made up from the
+/// rating, so their marks say nothing about single key points.
+///
+/// This is a guess from the record itself: there is no "source" field. A
+/// review made in nella with the reference shown before anything was typed
+/// looks the same, and counts as replayed.
+pub fn is_replayed(review: &Review) -> bool {
+    !review.gave_up && review.answer.trim().is_empty()
+}
+
+/// A review where you really tried: something was typed and it wasn't a
+/// give-up (which fills every mark and the rating for you). Only these say
+/// anything about your own marks and ratings.
+fn is_attempt(review: &Review) -> bool {
+    !review.gave_up && !review.answer.trim().is_empty()
+}
+
+/// How one key point has fared across the reviews made in nella.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeakPoint {
+    pub node_id: Uuid,
+    pub key_point_id: Uuid,
+    /// The key point's wording now.
+    pub text: String,
+    /// How many reviews marked it, and with what.
+    pub attempts: u32,
+    pub covered: u32,
+    pub partial: u32,
+    pub missed: u32,
+    pub wrong: u32,
+    /// When the newest review that marked it was saved.
+    pub last: Millis,
+}
+
+impl WeakPoint {
+    /// How far short of ✓ the point falls, from 0 (always covered) to 1
+    /// (always missed or wrong). A ~ counts half. 0 for no attempts.
+    pub fn shortfall(&self) -> f32 {
+        if self.attempts == 0 {
+            return 0.;
+        }
+        ((self.missed + self.wrong) as f32 + 0.5 * self.partial as f32) / self.attempts as f32
+    }
+}
+
+/// The key points of `graph` that are not always ✓, most short of it first
+/// (ties: more attempts first). Only reviews made in nella count (see
+/// [`is_replayed`]), and only points marked at least `min_attempts` times
+/// (at least once). Marks on key points that are gone from the map are
+/// ignored.
+pub fn weak_points(graph: &MapGraph, reviews: &[Review], min_attempts: u32) -> Vec<WeakPoint> {
+    let mut points: HashMap<Uuid, WeakPoint> = HashMap::new();
+    for node in graph.nodes() {
+        for key_point in &node.key_points {
+            points.insert(
+                key_point.id,
+                WeakPoint {
+                    node_id: node.id,
+                    key_point_id: key_point.id,
+                    text: key_point.text.clone(),
+                    attempts: 0,
+                    covered: 0,
+                    partial: 0,
+                    missed: 0,
+                    wrong: 0,
+                    last: 0,
+                },
+            );
+        }
+    }
+
+    for review in reviews.iter().filter(|r| is_attempt(r)) {
+        for mark in &review.marks {
+            let Some(point) = points.get_mut(&mark.key_point_id) else {
+                continue;
+            };
+            point.attempts += 1;
+            match mark.mark {
+                Mark::Covered => point.covered += 1,
+                Mark::Partial => point.partial += 1,
+                Mark::Missed => point.missed += 1,
+                Mark::Wrong => point.wrong += 1,
+            }
+            point.last = point.last.max(review.finished);
+        }
+    }
+
+    let mut weak: Vec<WeakPoint> = points
+        .into_values()
+        .filter(|p| p.attempts >= min_attempts.max(1) && p.shortfall() > 0.)
+        .collect();
+    weak.sort_by(|a, b| {
+        b.shortfall()
+            .total_cmp(&a.shortfall())
+            .then(b.attempts.cmp(&a.attempts))
+            .then(a.key_point_id.cmp(&b.key_point_id))
+    });
+    weak
+}
+
+/// One concept that was said to be mixed up with another, and how often.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confusion {
+    /// The concept being reviewed when the ⚠ was given.
+    pub node_id: Uuid,
+    /// The concept it was mixed up with. Either may be gone from the map.
+    pub other_id: Uuid,
+    pub count: u32,
+    /// When the newest such review was saved.
+    pub last: Millis,
+}
+
+/// The pairs named on ⚠ marks, most often first (ties: newest first). A pair
+/// has a direction: A mixed up with B is not B mixed up with A. ⚠ marks that
+/// didn't name a concept are not here; they show as `wrong` in
+/// [`weak_points`].
+pub fn confusions(reviews: &[Review]) -> Vec<Confusion> {
+    let mut pairs: HashMap<(Uuid, Uuid), Confusion> = HashMap::new();
+    for review in reviews {
+        for mark in &review.marks {
+            let (Mark::Wrong, Some(other_id)) = (mark.mark, mark.mixed_up_with) else {
+                continue;
+            };
+            let pair = pairs
+                .entry((review.node_id, other_id))
+                .or_insert(Confusion {
+                    node_id: review.node_id,
+                    other_id,
+                    count: 0,
+                    last: 0,
+                });
+            pair.count += 1;
+            pair.last = pair.last.max(review.finished);
+        }
+    }
+
+    let mut all: Vec<Confusion> = pairs.into_values().collect();
+    all.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then(b.last.cmp(&a.last))
+            .then(a.node_id.cmp(&b.node_id))
+            .then(a.other_id.cmp(&b.other_id))
+    });
+    all
+}
+
+/// How often the rating you gave differs from the one the marks suggest
+/// (`review::suggest_rating`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Overrides {
+    /// Same rating as suggested.
+    pub agreed: u32,
+    /// A better rating than suggested (Easy is never suggested, so every
+    /// Easy lands here).
+    pub easier: u32,
+    /// A worse rating than suggested.
+    pub harder: u32,
+}
+
+impl Overrides {
+    pub fn total(&self) -> u32 {
+        self.agreed + self.easier + self.harder
+    }
+}
+
+/// The [`Overrides`] of the reviews you really made: not give-ups (the
+/// rating is filled in for you) and not replayed ones (their marks are made
+/// up from the rating, so they always agree, apart from Easy).
+pub fn rating_overrides(reviews: &[Review]) -> Overrides {
+    let mut out = Overrides::default();
+    for review in reviews.iter().filter(|r| is_attempt(r)) {
+        let marks: Vec<Mark> = review.marks.iter().map(|m| m.mark).collect();
+        let Some(suggested) = suggest_rating(&marks) else {
+            continue;
+        };
+        match review.rating.number().cmp(&suggested.number()) {
+            Ordering::Equal => out.agreed += 1,
+            Ordering::Greater => out.easier += 1,
+            Ordering::Less => out.harder += 1,
+        }
+    }
+    out
+}
+
 /// The local days with a review, oldest first, each once.
 fn review_days(reviews: &[Review], utc_offset_minutes: i32) -> Vec<i64> {
     let mut days: Vec<i64> = reviews
@@ -210,7 +403,7 @@ fn streaks(days: &[i64], today: i64) -> (u32, u32) {
 mod tests {
     use super::*;
     use crate::model::MapGraph;
-    use crate::review::Rating;
+    use crate::review::{Rating, ReviewMark};
     use crate::schedule::Scheduler;
     use crate::skill_tree::standings;
 
@@ -352,6 +545,8 @@ mod tests {
         let overview = overview(&[], &HashMap::new(), &reviews, 3 * DAY, 0);
         assert_eq!(overview.time_spent, 10 * MINUTE + MAX_REVIEW_MILLIS);
         assert_eq!(overview.gave_up, 1);
+        // No answer was typed in the other two.
+        assert_eq!(overview.replayed, 2);
         assert_eq!(overview.ratings, [1, 0, 2, 0]);
     }
 
@@ -388,5 +583,180 @@ mod tests {
         let longer = super::forecast(&schedules, now, 10, 0);
         assert_eq!(longer.per_day.iter().sum::<u32>(), 4);
         assert_eq!(longer.per_day.len(), 10);
+    }
+
+    fn mark(key_point_id: Uuid, mark: Mark) -> ReviewMark {
+        ReviewMark {
+            key_point_id,
+            text: "A point".into(),
+            mark,
+            note: None,
+            mixed_up_with: None,
+        }
+    }
+
+    /// A review where something was typed.
+    fn attempt(node_id: Uuid, finished: Millis, rating: Rating, marks: Vec<ReviewMark>) -> Review {
+        Review {
+            answer: "my explanation".into(),
+            marks,
+            ..review(node_id, finished, rating)
+        }
+    }
+
+    #[test]
+    fn a_review_with_nothing_typed_looks_replayed_unless_it_gave_up() {
+        let id = Uuid::now_v7();
+        let typed = attempt(id, 0, Rating::Good, Vec::new());
+        let blank = review(id, 0, Rating::Good);
+        let gave_up = Review {
+            gave_up: true,
+            ..review(id, 0, Rating::Again)
+        };
+        let spaces = Review {
+            answer: "  \n".into(),
+            ..review(id, 0, Rating::Good)
+        };
+        assert!(!is_replayed(&typed));
+        assert!(is_replayed(&blank));
+        assert!(is_replayed(&spaces));
+        assert!(!is_replayed(&gave_up));
+    }
+
+    #[test]
+    fn weak_points_rank_by_how_far_short_they_fall() {
+        let mut graph = MapGraph::new("Test");
+        let node = graph.add_node("Vectors", 0., 0.);
+        let first = graph.add_key_point(node, "Magnitude").unwrap();
+        let second = graph.add_key_point(node, "Direction").unwrap();
+        let solid = graph.add_key_point(node, "Notation").unwrap();
+        let gone = Uuid::now_v7();
+
+        let marks = |a, b| {
+            vec![
+                mark(first, a),
+                mark(second, b),
+                mark(solid, Mark::Covered),
+                mark(gone, Mark::Missed),
+            ]
+        };
+        let reviews = [
+            attempt(node, DAY, Rating::Again, marks(Mark::Covered, Mark::Missed)),
+            attempt(
+                node,
+                2 * DAY,
+                Rating::Again,
+                marks(Mark::Partial, Mark::Wrong),
+            ),
+            attempt(
+                node,
+                3 * DAY,
+                Rating::Good,
+                marks(Mark::Covered, Mark::Covered),
+            ),
+            // Replayed: its made-up marks must not count.
+            Review {
+                answer: String::new(),
+                marks: marks(Mark::Missed, Mark::Missed),
+                ..review(node, 4 * DAY, Rating::Again)
+            },
+        ];
+
+        let weak = weak_points(&graph, &reviews, 1);
+        // `solid` is always covered and `gone` is not in the map.
+        assert_eq!(weak.len(), 2);
+        assert_eq!(weak[0].key_point_id, second);
+        assert_eq!(weak[0].text, "Direction");
+        assert_eq!(weak[0].node_id, node);
+        assert_eq!(
+            (
+                weak[0].attempts,
+                weak[0].missed,
+                weak[0].wrong,
+                weak[0].covered
+            ),
+            (3, 1, 1, 1)
+        );
+        assert!((weak[0].shortfall() - 2. / 3.).abs() < 1e-6);
+        assert_eq!(weak[0].last, 3 * DAY);
+        assert_eq!(weak[1].key_point_id, first);
+        assert!((weak[1].shortfall() - 1. / 6.).abs() < 1e-6);
+
+        // Needing more attempts than there were leaves nothing.
+        assert!(weak_points(&graph, &reviews, 4).is_empty());
+    }
+
+    #[test]
+    fn confusions_count_named_pairs_in_one_direction() {
+        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let wrong = |other: Option<Uuid>| ReviewMark {
+            mixed_up_with: other,
+            ..mark(Uuid::now_v7(), Mark::Wrong)
+        };
+        let reviews = [
+            attempt(a, DAY, Rating::Again, vec![wrong(Some(b))]),
+            attempt(a, 2 * DAY, Rating::Again, vec![wrong(Some(b)), wrong(None)]),
+            attempt(a, 3 * DAY, Rating::Again, vec![wrong(Some(c))]),
+            attempt(b, 4 * DAY, Rating::Again, vec![wrong(Some(a))]),
+            // Not a ⚠: no pair.
+            attempt(
+                c,
+                5 * DAY,
+                Rating::Hard,
+                vec![mark(Uuid::now_v7(), Mark::Partial)],
+            ),
+        ];
+
+        let pairs = confusions(&reviews);
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(
+            (pairs[0].node_id, pairs[0].other_id, pairs[0].count),
+            (a, b, 2)
+        );
+        assert_eq!(pairs[0].last, 2 * DAY);
+        // One each: the newest first.
+        assert_eq!((pairs[1].node_id, pairs[1].other_id), (b, a));
+        assert_eq!((pairs[2].node_id, pairs[2].other_id), (a, c));
+        assert!(confusions(&[]).is_empty());
+    }
+
+    #[test]
+    fn overrides_compare_the_rating_with_the_one_the_marks_suggest() {
+        let id = Uuid::now_v7();
+        let p = Uuid::now_v7();
+        let with = |rating, m| attempt(id, 0, rating, vec![mark(p, m)]);
+        let reviews = [
+            // Agreed: ✗ and Again; ~ and Hard.
+            with(Rating::Again, Mark::Missed),
+            with(Rating::Hard, Mark::Partial),
+            // Easier: ✓ but Easy; ✗ but Hard.
+            with(Rating::Easy, Mark::Covered),
+            with(Rating::Hard, Mark::Wrong),
+            // Harder: ✓ but Hard.
+            with(Rating::Hard, Mark::Covered),
+            // Left out: no marks, a give-up, and a replayed review.
+            attempt(id, 0, Rating::Good, Vec::new()),
+            Review {
+                gave_up: true,
+                marks: vec![mark(p, Mark::Missed)],
+                ..review(id, 0, Rating::Again)
+            },
+            Review {
+                marks: vec![mark(p, Mark::Covered)],
+                ..review(id, 0, Rating::Easy)
+            },
+        ];
+
+        let overrides = rating_overrides(&reviews);
+        assert_eq!(
+            overrides,
+            Overrides {
+                agreed: 2,
+                easier: 2,
+                harder: 1
+            }
+        );
+        assert_eq!(overrides.total(), 5);
+        assert_eq!(rating_overrides(&[]), Overrides::default());
     }
 }
