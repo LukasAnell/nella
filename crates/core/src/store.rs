@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use uuid::Uuid;
 
 use crate::card::CardAnswer;
-use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Node};
+use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Node, Tint};
 use crate::review::{Mark, Rating, Review, ReviewMark};
 
 /// Schema steps, oldest first; `PRAGMA user_version` counts how many have
@@ -119,6 +119,8 @@ CREATE INDEX card_answers_review ON card_answers(review_id);
     // `node_id` and `key_point_id`: the concept may be deleted (and the delete
     // undone) without touching the history.
     "ALTER TABLE review_marks ADD COLUMN mixed_up_with BLOB;",
+    // A concept's colour label, by name; NULL = none.
+    "ALTER TABLE nodes ADD COLUMN color TEXT;",
 ];
 
 #[derive(Debug)]
@@ -192,6 +194,20 @@ impl FromSql for EdgeKind {
                 format!("unknown edge kind {other:?}").into(),
             )),
         }
+    }
+}
+
+impl ToSql for Tint {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        self.name().to_sql()
+    }
+}
+
+impl FromSql for Tint {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let name = value.as_str()?;
+        Self::from_name(name)
+            .ok_or_else(|| FromSqlError::Other(format!("unknown colour {name:?}").into()))
     }
 }
 
@@ -319,7 +335,8 @@ impl Store {
         // rowid order = first-saved order, so nodes and links come back in
         // the order the map holds them.
         let mut stmt = self.conn.prepare(
-            "SELECT id, map_id, title, notes, reference, x, y, created, updated, reference_locked
+            "SELECT id, map_id, title, notes, reference, x, y, created, updated, reference_locked,
+                    color
              FROM nodes WHERE map_id = ?1 ORDER BY rowid",
         )?;
         let mut nodes = stmt
@@ -332,6 +349,7 @@ impl Store {
                     reference: row.get(4)?,
                     key_points: Vec::new(),
                     reference_locked: row.get(9)?,
+                    color: row.get(10)?,
                     x: row.get(5)?,
                     y: row.get(6)?,
                     created: row.get(7)?,
@@ -404,13 +422,13 @@ impl Store {
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO nodes (id, map_id, title, notes, reference, x, y, created, updated,
-                                    reference_locked)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                                    reference_locked, color)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                      map_id = excluded.map_id, title = excluded.title, notes = excluded.notes,
                      reference = excluded.reference, x = excluded.x, y = excluded.y,
                      created = excluded.created, updated = excluded.updated,
-                     reference_locked = excluded.reference_locked",
+                     reference_locked = excluded.reference_locked, color = excluded.color",
             )?;
             for n in graph.nodes() {
                 upsert.execute(params![
@@ -424,6 +442,7 @@ impl Store {
                     n.created,
                     n.updated,
                     n.reference_locked,
+                    n.color,
                 ])?;
             }
         }
@@ -1191,6 +1210,47 @@ mod tests {
         let node = g.node(node_id).unwrap();
         assert_eq!(node.reference, "kept");
         assert!(!node.reference_locked);
+    }
+
+    #[test]
+    fn a_colour_label_is_saved_changed_and_cleared() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = sample_map();
+        let (map_id, id) = (g.map().id, g.nodes()[0].id);
+        let colour = |store: &Store| {
+            store
+                .load_map(map_id)
+                .unwrap()
+                .unwrap()
+                .node(id)
+                .unwrap()
+                .color
+        };
+        g.set_color(id, Some(crate::model::Tint::Purple));
+        store.save_map(&g).unwrap();
+        assert_eq!(colour(&store), Some(crate::model::Tint::Purple));
+        g.set_color(id, Some(crate::model::Tint::Green));
+        store.save_map(&g).unwrap();
+        assert_eq!(colour(&store), Some(crate::model::Tint::Green));
+        g.set_color(id, None);
+        store.save_map(&g).unwrap();
+        assert_eq!(colour(&store), None);
+        assert_eq!(store.load_map(map_id).unwrap().unwrap(), g);
+    }
+
+    #[test]
+    fn an_unknown_colour_is_an_error() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = sample_map();
+        store.save_map(&g).unwrap();
+        store
+            .conn
+            .execute("UPDATE nodes SET color = 'beige'", [])
+            .unwrap();
+        assert!(matches!(
+            store.load_map(g.map().id),
+            Err(StoreError::Sqlite(_))
+        ));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::card::CardAnswer;
-use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Millis, Node};
+use crate::model::{Edge, EdgeKind, KeyPoint, LoadError, Map, MapGraph, Millis, Node, Tint};
 use crate::review::{Mark, Rating, Review, ReviewMark};
 
 /// The `format` field of every nella map file.
@@ -22,8 +22,9 @@ const FORMAT: &str = "nella-map";
 /// added each ⚠ mark's `note` and the top-level `card_answers` list; older
 /// files are read with neither. Version 6 added links of kind `related`
 /// (older files have only `requires`). Version 7 added each ⚠ mark's
-/// `mixed_up_with`; older files are read with none.
-const VERSION: u32 = 7;
+/// `mixed_up_with`; older files are read with none. Version 8 added each
+/// concept's `color`; older files are read with none.
+const VERSION: u32 = 8;
 
 /// Why a file couldn't be imported.
 #[derive(Debug)]
@@ -137,6 +138,9 @@ struct Concept {
     /// Missing in version 1 and 2 files.
     #[serde(default)]
     reference_locked: bool,
+    /// The colour label, by name. Missing in files before version 8.
+    #[serde(default)]
+    color: Option<Tint>,
     x: f32,
     y: f32,
     created: Millis,
@@ -337,6 +341,7 @@ pub fn export_with_history(graph: &MapGraph, reviews: &[Review], answers: &[Card
                     })
                     .collect(),
                 reference_locked: n.reference_locked,
+                color: n.color,
                 x: n.x,
                 y: n.y,
                 created: n.created,
@@ -461,6 +466,7 @@ pub fn import_with_history(
                 })
                 .collect(),
             reference_locked: c.reference_locked,
+            color: c.color,
             x: c.x,
             y: c.y,
             created: c.created,
@@ -564,6 +570,7 @@ mod tests {
         g.add_key_point(b, "Columns are \"images\" of the basis")
             .unwrap();
         g.set_reference_locked(b, true);
+        g.set_color(b, Some(Tint::Teal));
         g.add_requires(a, b).unwrap();
         g.add_requires(b, c).unwrap();
         g.add_requires(a, c).unwrap();
@@ -602,7 +609,7 @@ mod tests {
     fn file_names_its_format_and_version() {
         let value: Value = serde_json::from_str(&export(&sample())).unwrap();
         assert_eq!(value["format"], "nella-map");
-        assert_eq!(value["version"], 7);
+        assert_eq!(value["version"], 8);
         assert_eq!(value["concepts"][0]["reference_locked"], false);
         assert_eq!(value["concepts"][1]["reference_locked"], true);
         assert_eq!(value["links"][0]["kind"], "requires");
@@ -670,7 +677,7 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_reading_the_rest() {
-        let text = r#"{"format": "nella-map", "version": 8, "something": "new"}"#;
+        let text = r#"{"format": "nella-map", "version": 9, "something": "new"}"#;
         assert!(matches!(import(text), Err(ImportError::NewerVersion(8))));
     }
 
@@ -679,6 +686,34 @@ mod tests {
         let back = import(&export(&sample())).unwrap();
         let locked: Vec<bool> = back.nodes().iter().map(|n| n.reference_locked).collect();
         assert_eq!(locked, [false, true, false]);
+    }
+
+    #[test]
+    fn colour_labels_survive_the_round_trip_by_name() {
+        let value: Value = serde_json::from_str(&export(&sample())).unwrap();
+        assert_eq!(value["concepts"][1]["color"], "teal");
+        assert_eq!(value["concepts"][0]["color"], Value::Null);
+        let back = import(&export(&sample())).unwrap();
+        let colours: Vec<Option<Tint>> = back.nodes().iter().map(|n| n.color).collect();
+        assert_eq!(colours, [None, Some(Tint::Teal), None]);
+    }
+
+    #[test]
+    fn version_7_file_is_read_without_colours() {
+        let g = import_edited(|v| {
+            v["version"] = json!(7);
+            for concept in v["concepts"].as_array_mut().unwrap() {
+                concept.as_object_mut().unwrap().remove("color");
+            }
+        })
+        .unwrap();
+        assert!(g.nodes().iter().all(|n| n.color.is_none()));
+    }
+
+    #[test]
+    fn an_unknown_colour_is_a_syntax_error() {
+        let result = import_edited(|v| v["concepts"][0]["color"] = json!("beige"));
+        assert!(matches!(result, Err(ImportError::Syntax(_))));
     }
 
     /// A file written before the locked reference: version 2, no such field.

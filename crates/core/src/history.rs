@@ -11,7 +11,7 @@ use std::fmt;
 
 use uuid::Uuid;
 
-use crate::model::{Edge, KeyPoint, LinkError, LoadError, MapGraph, RemovedNode};
+use crate::model::{Edge, KeyPoint, LinkError, LoadError, MapGraph, RemovedNode, Tint};
 
 /// How many undo steps [`History::new`] keeps.
 pub const DEFAULT_LIMIT: usize = 100;
@@ -54,6 +54,12 @@ enum Edit {
         id: Uuid,
         old: bool,
         new: bool,
+    },
+    /// The colour label was set, changed or cleared.
+    SetColor {
+        id: Uuid,
+        old: Option<Tint>,
+        new: Option<Tint>,
     },
     /// A new key point, at `index` in the node's list.
     AddKeyPoint {
@@ -246,6 +252,23 @@ impl History {
                 id,
                 old,
                 new: locked,
+            });
+        }
+        true
+    }
+
+    /// Sets or clears the node's colour label as one step (it ends any typing
+    /// run). Returns `false` if the map has no such node.
+    pub fn set_color(&mut self, graph: &mut MapGraph, id: Uuid, color: Option<Tint>) -> bool {
+        let Some(old) = graph.node(id).map(|n| n.color) else {
+            return false;
+        };
+        if old != color {
+            graph.set_color(id, color);
+            self.record(Edit::SetColor {
+                id,
+                old,
+                new: color,
             });
         }
         true
@@ -649,6 +672,9 @@ fn apply(graph: &mut MapGraph, edit: &Edit, forward: bool) -> Result<(), UndoErr
             graph.set_reference_locked(*id, if forward { *new } else { *old }),
             *id,
         ),
+        Edit::SetColor { id, old, new } => {
+            found(graph.set_color(*id, if forward { *new } else { *old }), *id)
+        }
         Edit::SetKeyPoint {
             node,
             point,
@@ -1099,6 +1125,26 @@ mod tests {
         assert!(h.set_reference_locked(&mut g, ids[0], false));
         assert!(h.set_reference(&mut g, ids[0], "Other"));
         assert!(h.remove_key_point(&mut g, ids[0], k));
+    }
+
+    #[test]
+    fn a_colour_label_undoes_and_redoes_and_a_repeat_records_nothing() {
+        let (mut g, ids) = sample();
+        let mut h = History::new();
+        assert!(h.set_color(&mut g, ids[0], Some(Tint::Blue)));
+        assert!(h.set_color(&mut g, ids[0], Some(Tint::Blue)));
+        assert!(h.set_color(&mut g, ids[0], None));
+        assert!(!h.set_color(&mut g, Uuid::now_v7(), Some(Tint::Red)));
+        assert_eq!(g.node(ids[0]).unwrap().color, None);
+
+        assert_eq!(h.undo(&mut g), Ok(true));
+        assert_eq!(g.node(ids[0]).unwrap().color, Some(Tint::Blue));
+        assert_eq!(h.undo(&mut g), Ok(true));
+        assert_eq!(g.node(ids[0]).unwrap().color, None);
+        // The repeat made no step: nothing is left to undo.
+        assert_eq!(h.undo(&mut g), Ok(false));
+        assert_eq!(h.redo(&mut g), Ok(true));
+        assert_eq!(g.node(ids[0]).unwrap().color, Some(Tint::Blue));
     }
 
     #[test]

@@ -31,6 +31,54 @@ pub struct KeyPoint {
     pub updated: Millis,
 }
 
+/// A colour label for a concept, from a small fixed palette so the app can
+/// pick shades that read well in every theme. Stored and exported by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tint {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+}
+
+impl Tint {
+    /// Every colour, in the order a menu lists them.
+    pub const ALL: [Tint; 8] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Teal,
+        Self::Blue,
+        Self::Purple,
+        Self::Pink,
+    ];
+
+    /// The colour's name, as written to the database and to export files.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Teal => "teal",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Pink => "pink",
+        }
+    }
+
+    /// The colour called `name`, if there is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: Uuid,
@@ -45,6 +93,8 @@ pub struct Node {
     /// A locked reference: `History` refuses to change the reference and key
     /// points, so neither a hand edit nor Generate can overwrite them.
     pub reference_locked: bool,
+    /// The concept's colour label, if it has one.
+    pub color: Option<Tint>,
     /// Top-left corner in graph space.
     pub x: f32,
     pub y: f32,
@@ -245,6 +295,7 @@ impl MapGraph {
             reference: String::new(),
             key_points: Vec::new(),
             reference_locked: false,
+            color: None,
             x,
             y,
             created: now,
@@ -274,6 +325,12 @@ impl MapGraph {
     /// the map has no such node.
     pub fn set_reference_locked(&mut self, id: Uuid, locked: bool) -> bool {
         self.edit_node(id, |n| n.reference_locked = locked)
+    }
+
+    /// Sets or clears the node's colour label. Returns `false` if the map has
+    /// no such node.
+    pub fn set_color(&mut self, id: Uuid, color: Option<Tint>) -> bool {
+        self.edit_node(id, |n| n.color = color)
     }
 
     /// Appends a key point to the node's checklist and returns its ID, or
@@ -1132,6 +1189,31 @@ mod tests {
         assert_eq!(node.reference, "");
         assert!(node.key_points.is_empty());
         assert!(!node.reference_locked);
+    }
+
+    #[test]
+    fn a_colour_label_is_set_cleared_and_copied_by_duplicate() {
+        let (mut g, ids) = map_with(&["Vectors", "Matrices"]);
+        assert_eq!(g.node(ids[0]).unwrap().color, None);
+        assert!(g.set_color(ids[0], Some(Tint::Teal)));
+        assert_eq!(g.node(ids[0]).unwrap().color, Some(Tint::Teal));
+        assert_eq!(g.node(ids[1]).unwrap().color, None);
+
+        let copy = g.duplicate("Copy");
+        assert_eq!(copy.nodes()[0].color, Some(Tint::Teal));
+        assert_eq!(copy.nodes()[1].color, None);
+
+        assert!(g.set_color(ids[0], None));
+        assert_eq!(g.node(ids[0]).unwrap().color, None);
+        assert!(!g.set_color(Uuid::now_v7(), Some(Tint::Red)));
+    }
+
+    #[test]
+    fn every_colour_is_found_again_by_its_name() {
+        for tint in Tint::ALL {
+            assert_eq!(Tint::from_name(tint.name()), Some(tint));
+        }
+        assert_eq!(Tint::from_name("beige"), None);
     }
 
     #[test]
