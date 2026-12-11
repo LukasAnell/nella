@@ -11,6 +11,7 @@ A desktop study app built on the Feynman technique: explain concepts from memory
 - **Concept map:** concepts joined by prerequisite links, with auto-layout, undo/redo and color labels.
 - **Reviews:** explain a concept from memory, reveal its key points, mark each one, and let FSRS schedule the next review.
 - **Skill tree:** a concept stays locked until its prerequisites are passed, and failed reviews pull weak prerequisites back in.
+- **Stats:** streaks, a reviews-per-day calendar, a due forecast, and the key points you miss most.
 - **AI help (optional):** Gemini can write a concept's reference and key points, and suggest marks for your answer.
 - **Import and export:** JSON (lossless backup), CSV and Markdown outlines.
 
@@ -29,11 +30,11 @@ install -Dm644 crates/app/assets/icon.png ~/.local/share/icons/hicolor/256x256/a
 
 Your maps live in a SQLite file and your settings in a JSON file:
 
-| OS      | Maps                                       | Settings                              |
-| ------- | ------------------------------------------ | ------------------------------------- |
-| Linux   | `~/.local/share/nella/nella.db`            | `~/.config/nella/settings.json`       |
-| Windows | `%APPDATA%\nella`                          | `%APPDATA%\nella`                     |
-| macOS   | `~/Library/Application Support/nella`      | `~/Library/Application Support/nella` |
+| OS      | Maps                                  | Settings                              |
+| ------- | ------------------------------------- | ------------------------------------- |
+| Linux   | `~/.local/share/nella/nella.db`       | `~/.config/nella/settings.json`       |
+| Windows | `%APPDATA%\nella`                     | `%APPDATA%\nella`                     |
+| macOS   | `~/Library/Application Support/nella` | `~/Library/Application Support/nella` |
 
 ## Build and run
 
@@ -49,22 +50,24 @@ cargo run -p nella-app
 
 A map is a set of concepts. A link points from a prerequisite to the concept that needs it, and cycles are not allowed. A dashed **related** link joins two concepts that are easy to mix up and never locks anything.
 
-| Action      | How                                                              |
-| ----------- | ---------------------------------------------------------------- |
-| Add concept | Double-click empty canvas                                        |
-| Rename      | Double-click a concept                                           |
-| Link        | Drag from the dot beside a concept, or Alt+drag from anywhere    |
-| Related     | Alt+Shift+drag from anywhere on a concept                        |
-| Link (menu) | Select two concepts, then **Link** in the header                 |
-| Color       | Select concepts, then **Color** in the header                    |
-| Select      | Click; Ctrl+click or Ctrl+drag for several (Cmd on a Mac)        |
-| Move        | Drag a concept or the selection                                  |
-| Pan / zoom  | Drag empty canvas / mouse wheel                                  |
-| Delete      | Delete or Backspace, or right-click                              |
-| Undo / redo | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y                                  |
-| Select all  | Ctrl+A                                                           |
+| Action      | How                                                           |
+| ----------- | ------------------------------------------------------------- |
+| Add concept | Double-click empty canvas                                     |
+| Rename      | Double-click a concept                                        |
+| Link        | Drag from the dot beside a concept, or Alt+drag from anywhere |
+| Related     | Alt+Shift+drag from anywhere on a concept                     |
+| Link (menu) | Select two concepts, then **Link** in the header              |
+| Color       | Select concepts, then **Color** in the header                 |
+| Select      | Click; Ctrl+click or Ctrl+drag for several (Cmd on a Mac)     |
+| Move        | Drag a concept or the selection                               |
+| Pan / zoom  | Drag empty canvas / mouse wheel                               |
+| Delete      | Delete or Backspace, or right-click                           |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y                               |
+| Select all  | Ctrl+A                                                        |
 
-Shortcuts work when the canvas has focus. **Auto-layout** and **Export** are in the header; **New map**, **Import…** and **Settings…** are in the sidebar.
+Shortcuts work when the canvas has focus.
+**Auto-layout** and **Export** are in the header; **New map**, **Import…** and **Settings…** are in the sidebar.
+When you zoom out below 40 %, concept titles are hidden so a big map stays smooth.
 
 ### Concepts
 
@@ -90,6 +93,10 @@ Press **Review** in a concept's panel, or **Due (n)** in the header to see what 
 3. **Rate** it Again, Hard, Good or Easy. nella suggests a rating from your marks, and you can change it.
 
 nella schedules the next review with FSRS and shows when each concept is due. **History** lists a concept's past reviews. The title of a reviewed concept fades on the map as your chance of recalling it falls.
+
+**Stats** in the header shows numbers for the open map: how many concepts are new, due, locked or at risk, your ratings and time spent, your streak, a calendar of reviews per day, and how many concepts come due over the next 14 days.
+It also lists the key points you miss most often, the concepts you mix up most often, and how often you rate a review differently from what your marks suggest.
+Reviews imported from Anki are left out of the key-point and rating lists, because their marks are made up from the rating.
 
 ### The skill tree
 
