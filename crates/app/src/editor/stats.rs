@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use nella_core::Uuid;
@@ -346,6 +347,17 @@ fn date_text(day: i64) -> String {
     format!("{year:04}-{month:02}-{date:02}")
 }
 
+/// What a heatmap square says when the pointer rests on it: the date and how
+/// many reviews were made that day.
+fn day_tip(day: i64, count: u32) -> String {
+    let reviews = match count {
+        0 => "no reviews".to_string(),
+        1 => "1 review".to_string(),
+        _ => format!("{count} reviews"),
+    };
+    format!("{}: {reviews}", date_text(day))
+}
+
 /// The month name to put over each week's column, where a month begins. The
 /// first column is only named if the next one is in the same month, so two
 /// names never sit side by side.
@@ -379,12 +391,19 @@ fn swatch(level: u8, muted: Hsla, accent: Hsla) -> Div {
 /// month names above and a few weekday names on the left.
 fn heatmap(calendar: &Calendar, muted: Hsla, accent: Hsla) -> Div {
     let most = calendar.busiest().map_or(0, |(_, count)| count);
-    let columns = calendar.weeks.iter().map(|week| {
+    let columns = calendar.weeks.iter().enumerate().map(|(week, cells)| {
         v_flex()
             .gap_0p5()
-            .children(week.iter().map(|cell| match cell {
-                Some(count) => swatch(level(*count, most), muted, accent),
-                None => div().w(px(CELL)).h(px(CELL)),
+            .children(cells.iter().enumerate().map(|(row, cell)| match cell {
+                Some(count) => {
+                    let tip: SharedString = day_tip(calendar.day_at(week, row), *count).into();
+                    swatch(level(*count, most), muted, accent)
+                        .id(("day", week * 7 + row))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .into_any_element()
+                }
+                // A day after today: nothing to say.
+                None => div().w(px(CELL)).h(px(CELL)).into_any_element(),
             }))
     });
     let months = month_labels(calendar).into_iter().map(|label| {
@@ -621,8 +640,8 @@ mod tests {
     use nella_core::stats::{Blocker, Calendar, Confusion, Dependents, WeakPoint, calendar};
 
     use super::{
-        blocker_line, concepts, confusion_line, date_text, days, duration, level, month_labels,
-        needed_line, share, weak_line,
+        blocker_line, concepts, confusion_line, date_text, day_tip, days, duration, level,
+        month_labels, needed_line, share, weak_line,
     };
 
     #[test]
@@ -642,6 +661,13 @@ mod tests {
     fn a_day_number_reads_as_a_date() {
         assert_eq!(date_text(0), "1970-01-01");
         assert_eq!(date_text(20_798), "2026-12-11");
+    }
+
+    #[test]
+    fn a_square_says_the_date_and_how_many_reviews() {
+        assert_eq!(day_tip(20_798, 0), "2026-12-11: no reviews");
+        assert_eq!(day_tip(20_798, 1), "2026-12-11: 1 review");
+        assert_eq!(day_tip(20_798, 12), "2026-12-11: 12 reviews");
     }
 
     #[test]
