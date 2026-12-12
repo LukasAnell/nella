@@ -205,10 +205,13 @@ pub enum Arrangement {
     /// come last. Only a concept's parent is sure to come before it.
     Outline,
     /// Layers are rings around the first layer, which is in the middle; a
-    /// wide layer fills several rings, so the picture stays small.
+    /// wide layer fills several rings, so the picture stays small. The rings
+    /// are flattened to the shape of a concept (wide and short), so the
+    /// picture is a wide oval and the concepts sit closer than on circles.
     Radial,
     /// Like [`Arrangement::Radial`] but every layer is exactly one ring,
-    /// however wide: easy to read, and very large for a wide layer.
+    /// however wide, and the rings are circles: easy to read, and very large
+    /// for a wide layer.
     RadialSpread,
     /// One lane (column) per group of concepts, the layers of
     /// [`Arrangement::TopDown`] inside each lane, so concepts of a kind sit
@@ -326,11 +329,29 @@ fn ring_radius(n: usize, step: f32) -> f32 {
     }
 }
 
+/// How much shorter than wide the rings of a compact radial layout are. The
+/// rings are circles of the usual size drawn this many times as tall (1 for a
+/// circle). Seen so, a concept is a rectangle that fits inside a circle of one
+/// step, so nodes a step apart do not overlap, and the vertical step is no
+/// shorter than a box and its gap. (With a gap of a few units or less the
+/// rectangle is too wide for that, and the rings stay circles, as they were.)
+fn ring_squash(spacing: &Spacing) -> f32 {
+    let step = spacing.node_width + spacing.gap_x;
+    let share = spacing.node_width / step;
+    let floor = if share < 1. {
+        spacing.node_height / (1. - share * share).sqrt()
+    } else {
+        f32::INFINITY
+    };
+    ((spacing.node_height + spacing.gap_x).max(floor) / step).min(1.)
+}
+
 /// Rings: each layer starts on a ring one step outside the last and takes as
 /// many nodes as fit a step apart; the rest go on rings a step further out. The
-/// first layer starts in the middle with one node. With `spread` a layer is
-/// one ring, as big as it needs to be, instead. Unlinked nodes are placed as
-/// in [`layout`].
+/// first layer starts in the middle with one node. The rings are circles with
+/// `spread`, which makes a layer one ring, as big as it needs to be; without
+/// it they are flattened by [`ring_squash`]. Unlinked nodes are placed as in
+/// [`layout`].
 fn radial(
     node_count: usize,
     edges: &[(usize, usize)],
@@ -341,6 +362,7 @@ fn radial(
     // Centres of two nodes are at least this far apart, which keeps two
     // boxes of the default size from touching whatever the direction.
     let step = spacing.node_width + spacing.gap_x;
+    let squash = if spread { 1. } else { ring_squash(spacing) };
     let mut positions = vec![(0., 0.); node_count];
     // Radius of the outermost ring so far.
     let mut outer = 0.;
@@ -365,7 +387,7 @@ fn radial(
                 let angle = TAU * k as f32 / ring.len() as f32 + FRAC_PI_2;
                 positions[node] = (
                     radius * angle.cos() - spacing.node_width / 2.,
-                    radius * angle.sin() - spacing.node_height / 2.,
+                    radius * angle.sin() * squash - spacing.node_height / 2.,
                 );
             }
             outer = radius;
@@ -1467,9 +1489,11 @@ mod tests {
         let edges: Vec<_> = (1..7).map(|i| (0, i)).collect();
         let pos = arrange(Arrangement::Radial, 7, &edges, &s).unwrap();
         let centre = |n: usize| (pos[n].0 + s.node_width / 2., pos[n].1 + s.node_height / 2.);
+        // The rings are flattened, so measure with the height stretched back.
+        let squash = ring_squash(&s);
         let from_root = |n: usize| {
             let (c, r) = (centre(0), centre(n));
-            ((c.0 - r.0).powi(2) + (c.1 - r.1).powi(2)).sqrt()
+            ((c.0 - r.0).powi(2) + ((c.1 - r.1) / squash).powi(2)).sqrt()
         };
         let ring = from_root(1);
         assert!(ring >= s.node_width + s.gap_x - 0.01, "ring is {ring}");
@@ -1488,6 +1512,25 @@ mod tests {
         let height = pos.iter().map(|p| p.1).fold(0., f32::max) + s.node_height;
         assert!(width < 4_000. && height < 4_000., "{width} x {height}");
         assert_no_overlap(&pos, &s);
+    }
+
+    #[test]
+    fn radial_rings_are_flatter_than_circles_and_never_touch() {
+        let s = Spacing::default();
+        let squash = ring_squash(&s);
+        assert!(squash < 0.5, "{squash}");
+        // One root with 300 dependents: wide and short, not round.
+        let edges: Vec<_> = (1..301).map(|i| (0, i)).collect();
+        let pos = arrange(Arrangement::Radial, 301, &edges, &s).unwrap();
+        let width = pos.iter().map(|p| p.0).fold(0., f32::max) + s.node_width;
+        let height = pos.iter().map(|p| p.1).fold(0., f32::max) + s.node_height;
+        assert!(width > 1.5 * height, "{width} x {height}");
+        // The flattening keeps the boxes apart for other gaps too.
+        for gap_x in [10., 60., 200.] {
+            let other = Spacing { gap_x, ..s };
+            let pos = arrange(Arrangement::Radial, 301, &edges, &other).unwrap();
+            assert_no_overlap(&pos, &other);
+        }
     }
 
     #[test]
