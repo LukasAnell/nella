@@ -473,15 +473,21 @@ fn link_path_steps(options: LinkOptions, from: Pos, to: Pos, steps: usize) -> Ve
 /// Straight pieces a curved link is split into, at most.
 const CURVE_STEPS: usize = 32;
 /// ... and at least.
-const MIN_CURVE_STEPS: usize = 8;
-/// A curved link gets a piece for about every this many pixels of its length.
-const CURVE_PIECE_PX: f32 = 12.;
+const MIN_CURVE_STEPS: usize = 4;
+/// How far, in pixels, a straight piece of a curved link may stray from the
+/// true curve.
+const CURVE_TOLERANCE_PX: f32 = 1.;
 
 /// How many pieces to cut a curved link into when its ends are `length` graph
-/// units apart at `zoom`: every piece stays short enough on screen to look
-/// smooth, and a link that is small on screen doesn't pay for 32 of them.
+/// units apart at `zoom`. The pieces needed to keep every one within
+/// [`CURVE_TOLERANCE_PX`] of the curve grow with the square root of the
+/// link's length on screen (the bound for a cubic Bezier is
+/// `sqrt(0.75 * M / tolerance)`; here `M`, the largest second difference of
+/// the control points, is taken as the length), so a link that is small on
+/// screen doesn't pay for 32 of them and a long one stays smooth.
 fn curve_steps(length: f32, zoom: f32) -> usize {
-    ((length * zoom / CURVE_PIECE_PX).ceil() as usize).clamp(MIN_CURVE_STEPS, CURVE_STEPS)
+    ((0.75 * length * zoom / CURVE_TOLERANCE_PX).sqrt().ceil() as usize)
+        .clamp(MIN_CURVE_STEPS, CURVE_STEPS)
 }
 
 /// A smooth curve from `a` to `b` that leaves and enters at right angles to
@@ -2130,11 +2136,12 @@ mod tests {
     }
 
     #[test]
-    fn a_curve_gets_a_piece_per_twelve_pixels_between_eight_and_thirty_two() {
+    fn a_curve_gets_pieces_by_the_root_of_its_length_between_four_and_thirty_two() {
         assert_eq!(curve_steps(300., 0.25), 8);
-        assert_eq!(curve_steps(300., 1.), 25);
-        assert_eq!(curve_steps(300., 3.), 32);
-        assert_eq!(curve_steps(10., 1.), 8);
+        assert_eq!(curve_steps(400., 1.), 18);
+        assert_eq!(curve_steps(300., 3.), 26);
+        assert_eq!(curve_steps(2000., 3.), 32);
+        assert_eq!(curve_steps(10., 1.), 4);
     }
 
     #[test]
