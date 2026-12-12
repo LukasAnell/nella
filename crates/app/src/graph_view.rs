@@ -1339,10 +1339,14 @@ impl Scene {
             drawn.nodes += 1;
             let node_origin = view.to_screen(origin, self.positions[i]);
             let node_bounds = Bounds::new(node_origin, size(px(NODE_W * z), px(NODE_H * z)));
-            let background = if self.hovered == Some(i) {
-                self.colors.node_hover
-            } else {
-                self.colors.node
+            // Zoomed out so far that titles are hidden, a color label would be
+            // a band under two pixels wide: the box itself takes the color.
+            let tint = self.tints[i];
+            let zoomed_out = z < MIN_TITLE_ZOOM;
+            let background = match tint {
+                _ if self.hovered == Some(i) => self.colors.node_hover,
+                Some(tint) if zoomed_out => tint_color(tint, self.colors.dark),
+                _ => self.colors.node,
             };
             let link_target = self
                 .link
@@ -1385,7 +1389,9 @@ impl Scene {
 
             // A color label is a band inside the left edge, clear of the
             // outline (which carries the selected, locked and at-risk states).
-            if let Some(tint) = self.tints[i] {
+            if let Some(tint) = tint
+                && !zoomed_out
+            {
                 // 4 units in from the edge and 6 down, so it clears the
                 // 8-unit title padding and the rounded corners.
                 let width = 4. * z;
