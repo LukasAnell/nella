@@ -213,7 +213,8 @@ pub enum Arrangement {
     /// One lane (column) per group of concepts, the layers of
     /// [`Arrangement::TopDown`] inside each lane, so concepts of a kind sit
     /// together. The groups come from [`arrange_grouped`]; the app uses the
-    /// color labels. With no groups there is one lane.
+    /// color labels, the skill-tree states or the schedule. With no groups
+    /// there is one lane.
     ByGroup,
     /// Each connected group of concepts (linked by prerequisites or related
     /// links, directly or through others) is laid out as in

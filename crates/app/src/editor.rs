@@ -39,6 +39,7 @@ mod files;
 mod follow_up;
 mod generate;
 mod history;
+mod lanes;
 mod related;
 mod review;
 mod settings;
@@ -49,6 +50,7 @@ use detail::Detail;
 use files::ExportFormat;
 use follow_up::CardReview;
 use generate::Generating;
+use lanes::LaneKey;
 use review::Reviewing;
 use study::Study;
 
@@ -63,19 +65,33 @@ fn link_options(settings: &Settings) -> graph_view::LinkOptions {
 
 const NEW_CONCEPT: &str = "New concept";
 
-/// The Auto-layout menu: each arrangement with its label.
-const ARRANGEMENTS: [(Arrangement, &str); 11] = [
-    (Arrangement::TopDown, "Top to bottom"),
-    (Arrangement::BottomUp, "Bottom to top"),
-    (Arrangement::LeftToRight, "Left to right"),
-    (Arrangement::Tree, "Tree"),
-    (Arrangement::Outline, "Outline"),
-    (Arrangement::Radial, "Radial (compact)"),
-    (Arrangement::RadialSpread, "Radial (spread out)"),
-    (Arrangement::ByGroup, "By color label"),
-    (Arrangement::Clusters, "Connected groups"),
-    (Arrangement::Spiral, "Spiral"),
-    (Arrangement::Grid, "Compact grid"),
+/// What an entry of the Auto-layout menu asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// One of the arrangements that need nothing but the links.
+    Arrange(Arrangement),
+    /// Lanes (`Arrangement::ByGroup`) made from this.
+    Lanes(LaneKey),
+}
+
+/// The Auto-layout menu: each choice with its label.
+const ARRANGEMENTS: [(Choice, &str); 13] = [
+    (Choice::Arrange(Arrangement::TopDown), "Top to bottom"),
+    (Choice::Arrange(Arrangement::BottomUp), "Bottom to top"),
+    (Choice::Arrange(Arrangement::LeftToRight), "Left to right"),
+    (Choice::Arrange(Arrangement::Tree), "Tree"),
+    (Choice::Arrange(Arrangement::Outline), "Outline"),
+    (Choice::Arrange(Arrangement::Radial), "Radial (compact)"),
+    (
+        Choice::Arrange(Arrangement::RadialSpread),
+        "Radial (spread out)",
+    ),
+    (Choice::Lanes(LaneKey::Color), "By color label"),
+    (Choice::Lanes(LaneKey::State), "By state"),
+    (Choice::Lanes(LaneKey::Due), "By due"),
+    (Choice::Arrange(Arrangement::Clusters), "Connected groups"),
+    (Choice::Arrange(Arrangement::Spiral), "Spiral"),
+    (Choice::Arrange(Arrangement::Grid), "Compact grid"),
 ];
 
 /// A drag on the canvas, from left-button down until it's released.
@@ -1032,12 +1048,7 @@ impl Editor {
     /// The header's "Auto-layout" menu: computes the chosen arrangement
     /// (`layout::arrange`) on a background thread; `apply_layout` takes it
     /// from there.
-    fn auto_layout(
-        &mut self,
-        arrangement: Arrangement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn auto_layout(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(window, cx);
         let Some(open) = &mut self.open else {
             return;
@@ -1050,21 +1061,17 @@ impl Editor {
             node_height: NODE_H,
             ..Spacing::default()
         };
-        // One lane per color label, in the order of the Color menu, with the
-        // concepts that have none last.
-        let groups: Vec<usize> = open
-            .graph
-            .nodes()
-            .iter()
-            .map(|n| n.color.map_or(Tint::ALL.len(), |tint| tint as usize))
-            .collect();
+        let (arrangement, groups) = match choice {
+            Choice::Arrange(arrangement) => (arrangement, Vec::new()),
+            Choice::Lanes(key) => (Arrangement::ByGroup, key.groups(open, now_millis())),
+        };
         let task = cx.background_spawn(async move {
             layout::arrange_grouped(arrangement, count, &links, &related, &groups, &spacing)
         });
         open.layout_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
-                this.apply_layout(arrangement, shape, result, window, cx)
+                this.apply_layout(choice, shape, result, window, cx)
             })
             .ok();
         }));
@@ -1076,7 +1083,7 @@ impl Editor {
     /// or links changed while the layout ran, starts over instead.
     fn apply_layout(
         &mut self,
-        arrangement: Arrangement,
+        choice: Choice,
         shape: Shape,
         result: Result<Vec<Pos>, LayoutError>,
         window: &mut Window,
@@ -1096,7 +1103,7 @@ impl Editor {
             }
         };
         if Shape::of(&open.graph) != shape {
-            self.auto_layout(arrangement, window, cx);
+            self.auto_layout(choice, window, cx);
             return;
         }
         // One step and one pass over the map (a `move_node` per concept looks

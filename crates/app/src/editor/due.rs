@@ -21,7 +21,7 @@ use super::{Editor, OpenMap, report};
 
 /// The reviewable concepts of the open map with where each stands. Cards are
 /// taken from the cache; until it is filled every concept shows as new.
-fn schedule_of(open: &OpenMap) -> Vec<ConceptSchedule> {
+pub(super) fn schedule_of(open: &OpenMap) -> Vec<ConceptSchedule> {
     match &open.cards {
         Some(cards) => concepts(&open.graph, cards),
         None => concepts(&open.graph, &HashMap::new()),
