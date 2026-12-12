@@ -233,6 +233,34 @@ fn clip_segment(((left, top), (right, bottom)): Rect, a: Pos, b: Pos) -> Option<
     Some((enter, leave))
 }
 
+/// The parts of the polyline through `points` that lie in `view` (with
+/// [`CULL_MARGIN`] to spare), each part as the points it runs through; a
+/// polyline that leaves the view and comes back gives two. Cutting a link at
+/// the edge of the view keeps what is handed to GPUI no bigger than the canvas:
+/// the cost of filling a path grows with its extent (its cells grow with it),
+/// and a link in a wide map can be thousands of pixels long.
+fn clip_polyline(view: Rect, points: &[Pos]) -> Vec<Vec<Pos>> {
+    let mut runs: Vec<Vec<Pos>> = Vec::new();
+    // Whether the last run ends where the next piece begins.
+    let mut joined = false;
+    for piece in points.windows(2) {
+        let (a, b) = (piece[0], piece[1]);
+        let Some((enter, leave)) = clip_segment(view, a, b) else {
+            joined = false;
+            continue;
+        };
+        let at = |share: f32| (a.0 + (b.0 - a.0) * share, a.1 + (b.1 - a.1) * share);
+        if !(joined && enter == 0.) {
+            runs.push(vec![at(enter)]);
+        }
+        if let Some(run) = runs.last_mut() {
+            run.push(at(leave));
+        }
+        joined = leave == 1.;
+    }
+    runs
+}
+
 /// The dashes of the straight line from `from` to `to` that may touch `view`,
 /// as `(start, end)` distances along the line, in order. Dashes begin every
 /// `dash + gap` from `from` whether or not they are shown, so the pattern
@@ -781,28 +809,39 @@ impl Batch {
 
     /// A requires-link along `path` (graph space) with an arrowhead at its
     /// last point, pointing the way the path's last piece runs.
-    fn add_link(&mut self, path: &[Pos]) {
+    ///
+    /// Only what may touch `visible` (graph space) is built: a link can run
+    /// far beyond the canvas, and a path's cost grows with its extent.
+    fn add_link(&mut self, path: &[Pos], visible: Rect) {
         let Some((line, tip, direction)) = split_arrow(path) else {
             return;
         };
         let (view, origin) = (self.view, self.origin);
 
-        if let Some((&first, rest)) = line.split_first()
-            && !rest.is_empty()
-        {
-            self.lines.move_to(view.to_screen(origin, first));
-            for &point in rest {
-                self.lines.line_to(view.to_screen(origin, point));
+        for run in clip_polyline(visible, &line) {
+            if let Some((&first, rest)) = run.split_first() {
+                self.lines.move_to(view.to_screen(origin, first));
+                for &point in rest {
+                    self.lines.line_to(view.to_screen(origin, point));
+                }
+                self.has_lines = true;
             }
-            self.has_lines = true;
         }
 
-        let [tip, left, right] = head_corners(tip, direction);
-        self.heads.move_to(view.to_screen(origin, tip));
-        self.heads.line_to(view.to_screen(origin, left));
-        self.heads.line_to(view.to_screen(origin, right));
-        self.heads.close();
-        self.has_heads = true;
+        // The head reaches `ARROW` back from its tip and 5 units to the side.
+        let reach = ARROW + CULL_MARGIN;
+        let head_box = (
+            (tip.0 - reach, tip.1 - reach),
+            (tip.0 + reach, tip.1 + reach),
+        );
+        if overlaps(visible, head_box) {
+            let [tip, left, right] = head_corners(tip, direction);
+            self.heads.move_to(view.to_screen(origin, tip));
+            self.heads.line_to(view.to_screen(origin, left));
+            self.heads.line_to(view.to_screen(origin, right));
+            self.heads.close();
+            self.has_heads = true;
+        }
         self.links += 1;
     }
 
@@ -1110,10 +1149,11 @@ impl Scene {
         path: &[Pos],
         color: Hsla,
         width: f32,
+        visible: Rect,
         window: &mut Window,
     ) {
         let mut batch = Batch::new(self.viewport, origin, width);
-        batch.add_link(path);
+        batch.add_link(path, visible);
         batch.paint(color, window);
     }
 
@@ -1269,7 +1309,7 @@ impl Scene {
             if kind == EdgeKind::Related {
                 ordinary.add_dashes((path[0], path[1]), visible);
             } else {
-                ordinary.add_link(&path);
+                ordinary.add_link(&path, visible);
             }
             if ordinary.is_full() {
                 ordinary.paint(self.colors.edge, window);
@@ -1280,7 +1320,7 @@ impl Scene {
             if kind == EdgeKind::Related {
                 self.paint_dashed(origin, (path[0], path[1]), color, width, visible, window);
             } else {
-                self.paint_link(origin, &path, color, width, window);
+                self.paint_link(origin, &path, color, width, visible, window);
             }
         }
 
@@ -1483,7 +1523,7 @@ impl Scene {
                         link.to,
                     ],
                 };
-                self.paint_link(origin, &path, color, 2., window);
+                self.paint_link(origin, &path, color, 2., visible, window);
             }
         }
 
@@ -1529,9 +1569,9 @@ mod tests {
     // `gpui_kit::*`), which then takes the place of `#[test]`.
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
-        NODE_W, Pos, Side, Viewport, anchors, curve_steps, dash_pattern, dashes_in_view, fade,
-        handle_at, head_corners, link_gesture, link_in_view, link_path, link_path_steps,
-        node_in_view, path_in_view, split_arrow, tint_color,
+        NODE_W, Pos, Side, Viewport, anchors, clip_polyline, curve_steps, dash_pattern,
+        dashes_in_view, fade, handle_at, head_corners, link_gesture, link_in_view, link_path,
+        link_path_steps, node_in_view, path_in_view, split_arrow, tint_color,
     };
     use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
@@ -1896,6 +1936,64 @@ mod tests {
         // Below that they grow in graph units, so they stay 6 and 4 pixels.
         assert_eq!(dash_pattern(0.5), (12., 8.));
         assert_eq!(dash_pattern(0.25), (24., 16.));
+    }
+
+    /// Whether two points are within a hundredth of a unit of each other (the
+    /// clipped points of a long line carry rounding of that size).
+    fn close(a: Pos, b: Pos) -> bool {
+        (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
+    }
+
+    #[test]
+    fn a_polyline_inside_the_view_is_kept_whole() {
+        let view = ((0., 0.), (100., 100.));
+        let points = [(10., 10.), (50., 90.), (90., 20.)];
+        assert_eq!(clip_polyline(view, &points), vec![points.to_vec()]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_at_the_edges_of_the_view() {
+        let view = ((0., 0.), (100., 100.));
+        let runs = clip_polyline(view, &[(-5_000., 50.), (5_000., 50.)]);
+        // The cut falls `CULL_MARGIN` (8 units) outside the view on each side.
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].len(), 2);
+        assert!(close(runs[0][0], (-8., 50.)), "{:?}", runs[0][0]);
+        assert!(close(runs[0][1], (108., 50.)), "{:?}", runs[0][1]);
+    }
+
+    #[test]
+    fn a_polyline_crossing_the_edge_stays_one_run() {
+        let view = ((0., 0.), (100., 100.));
+        let runs = clip_polyline(view, &[(-50., 50.), (50., 50.), (150., 50.)]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].len(), 3);
+        assert!(close(runs[0][0], (-8., 50.)));
+        assert!(close(runs[0][1], (50., 50.)));
+        assert!(close(runs[0][2], (108., 50.)));
+    }
+
+    #[test]
+    fn a_polyline_that_leaves_the_view_and_comes_back_is_two_runs() {
+        let view = ((0., 0.), (100., 100.));
+        // Down out of the view, across far below it, and back up.
+        let runs = clip_polyline(
+            view,
+            &[(20., 50.), (20., 5_000.), (80., 5_000.), (80., 50.)],
+        );
+        assert_eq!(runs.len(), 2);
+        assert!(close(runs[0][0], (20., 50.)));
+        assert!(close(*runs[0].last().unwrap(), (20., 108.)));
+        assert!(close(runs[1][0], (80., 108.)));
+        assert!(close(*runs[1].last().unwrap(), (80., 50.)));
+    }
+
+    #[test]
+    fn a_polyline_that_misses_the_view_has_no_runs() {
+        let view = ((0., 0.), (100., 100.));
+        assert!(clip_polyline(view, &[(200., 200.), (5_000., 300.)]).is_empty());
+        assert!(clip_polyline(view, &[(50., 50.)]).is_empty());
+        assert!(clip_polyline(view, &[]).is_empty());
     }
 
     #[test]
