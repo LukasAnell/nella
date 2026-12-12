@@ -1578,6 +1578,7 @@ impl Editor {
             .size_full()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_3()
                     .px_3()
                     .py_2()
