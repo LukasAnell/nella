@@ -1432,6 +1432,26 @@ impl Editor {
         }
     }
 
+    /// The header's "Fit" button: zooms and pans to show every concept.
+    fn fit_view(&mut self, cx: &mut Context<Self>) {
+        let size = self.canvas_bounds.get().size;
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let nodes = open.graph.nodes();
+        if nodes.is_empty() {
+            return;
+        }
+        let (mut min, mut max) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+        for node in nodes {
+            min = (min.0.min(node.x), min.1.min(node.y));
+            max = (max.0.max(node.x + NODE_W), max.1.max(node.y + NODE_H));
+        }
+        let size = (f32::from(size.width), f32::from(size.height));
+        open.viewport = Viewport::fit((min, max), size);
+        cx.notify();
+    }
+
     /// The title field over the concept being renamed, placed on the canvas
     /// at the node's current pan and zoom (at least 120 px wide, so it stays
     /// usable when zoomed out).
@@ -1690,6 +1710,13 @@ impl Editor {
                                     ))
                                 })
                             }),
+                    )
+                    .child(
+                        Button::new("fit-view")
+                            .ghost()
+                            .label("Fit")
+                            .disabled(open.graph.nodes().is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| this.fit_view(cx))),
                     )
                     .child(
                         Button::new("reset-view")

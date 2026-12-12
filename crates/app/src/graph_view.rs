@@ -75,6 +75,8 @@ fn dash_pattern(zoom: f32) -> (f32, f32) {
 }
 const MIN_ZOOM: f32 = 0.01;
 const MAX_ZOOM: f32 = 3.;
+/// Room kept round the map by [`Viewport::fit`], in pixels.
+const FIT_MARGIN: f32 = 40.;
 
 /// Where the graph sits on the canvas:
 /// screen = canvas origin + pan + graph × zoom.
@@ -134,6 +136,24 @@ type Rect = (Pos, Pos);
 const CULL_MARGIN: f32 = 8.;
 
 impl Viewport {
+    /// A view of a canvas of `size` pixels that shows all of `content` in the
+    /// middle, with `FIT_MARGIN` round it: as big as fits, but never bigger
+    /// than 100 %, so a small map keeps its natural size.
+    pub fn fit(content: Rect, (width, height): (f32, f32)) -> Self {
+        let (min, max) = content;
+        let (w, h) = ((max.0 - min.0).max(1.), (max.1 - min.1).max(1.));
+        let room = |size: f32| (size - 2. * FIT_MARGIN).max(0.);
+        let (by_width, by_height) = (room(width) / w, room(height) / h);
+        let zoom = by_width.min(by_height).clamp(MIN_ZOOM, 1.);
+        Self {
+            pan: (
+                (width - w * zoom) / 2. - min.0 * zoom,
+                (height - h * zoom) / 2. - min.1 * zoom,
+            ),
+            zoom,
+        }
+    }
+
     /// The part of the graph a canvas of `size` pixels shows.
     pub fn visible(self, (width, height): (f32, f32)) -> Rect {
         (
@@ -1873,6 +1893,41 @@ mod tests {
         assert_eq!(link_gesture(false, true), None);
         assert_eq!(link_gesture(true, false), Some(EdgeKind::Requires));
         assert_eq!(link_gesture(true, true), Some(EdgeKind::Related));
+    }
+
+    #[test]
+    fn fit_shows_all_of_a_big_map_in_the_middle() {
+        // 4,000 x 1,000 units on a 800 x 600 canvas: the width decides.
+        let content = ((100., 50.), (4_100., 1_050.));
+        let view = Viewport::fit(content, (800., 600.));
+        assert!(near(view.zoom, 720. / 4_000.));
+        let ((left, top), (right, bottom)) = view.visible((800., 600.));
+        assert!(left <= 100. && right >= 4_100. && top <= 50. && bottom >= 1_050.);
+        // The map is centred: the same room on both sides.
+        // (Graph units run to the thousands, so f32 rounding is above `near`.)
+        assert!((100. - left - (right - 4_100.)).abs() < 1e-2);
+        assert!((50. - top - (bottom - 1_050.)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn fit_does_not_blow_a_small_map_up() {
+        let view = Viewport::fit(((0., 0.), (200., 100.)), (800., 600.));
+        assert!(near(view.zoom, 1.));
+        // Centred: 300 px left of it, 250 above.
+        assert!(near(view.pan.0, 300.) && near(view.pan.1, 250.));
+    }
+
+    #[test]
+    fn fit_keeps_the_zoom_floor_on_a_tiny_canvas_or_a_huge_map() {
+        let huge = ((0., 0.), (1e7, 1e7));
+        assert!(near(
+            Viewport::fit(huge, (800., 600.)).zoom,
+            super::MIN_ZOOM
+        ));
+        assert!(near(
+            Viewport::fit(((0., 0.), (200., 100.)), (50., 50.)).zoom,
+            super::MIN_ZOOM
+        ));
     }
 
     #[test]
