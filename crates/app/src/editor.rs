@@ -18,7 +18,7 @@ use gpui_kit::*;
 use nella_core::Uuid;
 use nella_core::history::History;
 use nella_core::layout::{self, Arrangement, LayoutError, Spacing};
-use nella_core::model::{EdgeKind, Map, MapGraph, Tint, now_millis};
+use nella_core::model::{Edge, EdgeKind, Map, MapGraph, Tint, now_millis};
 use nella_core::review::Review;
 use nella_core::schedule::{Card, Scheduler};
 use nella_core::settings::Settings;
@@ -72,6 +72,28 @@ enum Choice {
     Arrange(Arrangement),
     /// Lanes (`Arrangement::ByGroup`) made from this.
     Lanes(LaneKey),
+}
+
+/// What an auto-layout was asked for: a choice, for the whole map or for the
+/// concepts that were selected when it was asked.
+#[derive(Clone)]
+struct LayoutJob {
+    choice: Choice,
+    /// `None` for the whole map.
+    within: Option<HashSet<Uuid>>,
+}
+
+/// The top-left corner of the box around the concepts in `within` (the origin
+/// if it is `None` or holds none of the map's concepts).
+fn corner_of(graph: &MapGraph, within: Option<&HashSet<Uuid>>) -> Pos {
+    let Some(within) = within else {
+        return (0., 0.);
+    };
+    let mut nodes = graph.nodes().iter().filter(|n| within.contains(&n.id));
+    let Some(first) = nodes.next() else {
+        return (0., 0.);
+    };
+    nodes.fold((first.x, first.y), |(x, y), n| (x.min(n.x), y.min(n.y)))
 }
 
 /// The Auto-layout menu: each choice with its label.
@@ -366,6 +388,13 @@ impl OpenMap {
         self.handle_sides.get(&id).copied().unwrap_or_default()
     }
 
+    /// What a pick from the Auto-layout menu asks for: the selected concepts
+    /// if there are two or more, else the whole map.
+    fn layout_job(&self, choice: Choice) -> LayoutJob {
+        let within = (self.selected.nodes.len() >= 2).then(|| self.selected.nodes.clone());
+        LayoutJob { choice, within }
+    }
+
     /// The concepts that show a link handle: the hovered one, and the
     /// selected one if it is the only one. None while dragging.
     fn handle_owners(&self) -> Vec<Uuid> {
@@ -396,15 +425,21 @@ struct Shape {
 }
 
 impl Shape {
-    fn of(graph: &MapGraph) -> Self {
+    /// The concepts in `within` (all of them if `None`), in map order, and the
+    /// links between two of them.
+    fn of(graph: &MapGraph, within: Option<&HashSet<Uuid>>) -> Self {
+        let keep = |id: &Uuid| within.is_none_or(|w| w.contains(id));
+        let ends = |e: &Edge| keep(&e.from_node) && keep(&e.to_node);
         Self {
-            nodes: graph.nodes().iter().map(|n| n.id).collect(),
+            nodes: graph.nodes().iter().map(|n| n.id).filter(keep).collect(),
             links: graph
                 .requires_edges()
+                .filter(|e| ends(e))
                 .map(|e| (e.from_node, e.to_node))
                 .collect(),
             related: graph
                 .related_edges()
+                .filter(|e| ends(e))
                 .map(|e| (e.from_node, e.to_node))
                 .collect(),
         }
@@ -1046,14 +1081,14 @@ impl Editor {
     }
 
     /// The header's "Auto-layout" menu: computes the chosen arrangement
-    /// (`layout::arrange`) on a background thread; `apply_layout` takes it
-    /// from there.
-    fn auto_layout(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+    /// (`layout::arrange`) of the whole map, or of the selected concepts, on a
+    /// background thread; `apply_layout` takes it from there.
+    fn auto_layout(&mut self, job: LayoutJob, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(window, cx);
         let Some(open) = &mut self.open else {
             return;
         };
-        let shape = Shape::of(&open.graph);
+        let shape = Shape::of(&open.graph, job.within.as_ref());
         let count = shape.nodes.len();
         let (links, related) = shape.link_indices();
         let spacing = Spacing {
@@ -1061,9 +1096,24 @@ impl Editor {
             node_height: NODE_H,
             ..Spacing::default()
         };
-        let (arrangement, groups) = match choice {
+        let (arrangement, groups) = match job.choice {
             Choice::Arrange(arrangement) => (arrangement, Vec::new()),
-            Choice::Lanes(key) => (Arrangement::ByGroup, key.groups(open, now_millis())),
+            Choice::Lanes(key) => {
+                let groups = key.groups(open, now_millis());
+                // The lanes of a few concepts: only theirs, in map order.
+                let groups = match &job.within {
+                    Some(within) => open
+                        .graph
+                        .nodes()
+                        .iter()
+                        .zip(groups)
+                        .filter(|(n, _)| within.contains(&n.id))
+                        .map(|(_, group)| group)
+                        .collect(),
+                    None => groups,
+                };
+                (Arrangement::ByGroup, groups)
+            }
         };
         let task = cx.background_spawn(async move {
             layout::arrange_grouped(arrangement, count, &links, &related, &groups, &spacing)
@@ -1071,19 +1121,21 @@ impl Editor {
         open.layout_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
-                this.apply_layout(choice, shape, result, window, cx)
+                this.apply_layout(job, shape, result, window, cx)
             })
             .ok();
         }));
         cx.notify();
     }
 
-    /// Moves every concept to its computed place as one undo step, saves,
-    /// and resets the view so the layout's top-left is in sight. If concepts
-    /// or links changed while the layout ran, starts over instead.
+    /// Moves every concept of the job to its computed place as one undo step
+    /// and saves. A whole map is reset to the origin and the view too, so the
+    /// layout's top-left is in sight; a few concepts keep their corner and the
+    /// view. If concepts or links changed while the layout ran, starts over
+    /// instead.
     fn apply_layout(
         &mut self,
-        choice: Choice,
+        job: LayoutJob,
         shape: Shape,
         result: Result<Vec<Pos>, LayoutError>,
         window: &mut Window,
@@ -1102,20 +1154,26 @@ impl Editor {
                 return;
             }
         };
-        if Shape::of(&open.graph) != shape {
-            self.auto_layout(choice, window, cx);
+        if Shape::of(&open.graph, job.within.as_ref()) != shape {
+            self.auto_layout(job, window, cx);
             return;
         }
+        // A few concepts keep the corner they had; the whole map starts at
+        // the origin.
+        let (left, top) = corner_of(&open.graph, job.within.as_ref());
         // One step and one pass over the map (a `move_node` per concept looks
         // each up by scanning: about 300 ms for 14,800 concepts).
         let places: Vec<(Uuid, f32, f32)> = shape
             .nodes
             .iter()
             .zip(&positions)
-            .map(|(&id, &(x, y))| (id, x, y))
+            .map(|(&id, &(x, y))| (id, left + x, top + y))
             .collect();
         open.history.move_nodes(&mut open.graph, &places);
-        open.viewport = Viewport::default();
+        // The view stays where it is for a few concepts.
+        if job.within.is_none() {
+            open.viewport = Viewport::default();
+        }
         self.save_open(window, cx);
         cx.notify();
     }
@@ -1714,7 +1772,10 @@ impl Editor {
                     .child(
                         Button::new("auto-layout")
                             .ghost()
-                            .label("Auto-layout")
+                            .label(match open.selected.nodes.len() {
+                                0 | 1 => "Auto-layout".to_string(),
+                                n => format!("Auto-layout selection ({n})"),
+                            })
                             .disabled(open.graph.nodes().is_empty() || open.layout_task.is_some())
                             .dropdown_menu(move |menu, _, _| {
                                 ARRANGEMENTS.into_iter().fold(menu, |menu, (kind, label)| {
@@ -1723,7 +1784,11 @@ impl Editor {
                                         move |_, window, cx| {
                                             editor
                                                 .update(cx, |this, cx| {
-                                                    this.auto_layout(kind, window, cx)
+                                                    let Some(open) = &this.open else {
+                                                        return;
+                                                    };
+                                                    let job = open.layout_job(kind);
+                                                    this.auto_layout(job, window, cx)
                                                 })
                                                 .ok();
                                         },
@@ -1952,5 +2017,80 @@ impl Render for Editor {
                     .child(sidebar)
                     .child(div().flex_1().h_full().overflow_hidden().child(main)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use nella_core::Uuid;
+    use nella_core::layout::Arrangement;
+    use nella_core::model::MapGraph;
+
+    use super::{Choice, OpenMap, Selection, Shape, corner_of};
+
+    /// A requires b requires c, and c is related to d.
+    fn map() -> (MapGraph, [Uuid; 4]) {
+        let mut graph = MapGraph::new("Test");
+        let a = graph.add_node("A", 50., 80.);
+        let b = graph.add_node("B", 10., 200.);
+        let c = graph.add_node("C", 300., 20.);
+        let d = graph.add_node("D", 0., 0.);
+        graph.add_requires(a, b).unwrap();
+        graph.add_requires(b, c).unwrap();
+        graph.add_related(c, d).unwrap();
+        (graph, [a, b, c, d])
+    }
+
+    #[test]
+    fn a_whole_map_shape_has_every_concept_and_link() {
+        let (graph, ids) = map();
+        let shape = Shape::of(&graph, None);
+        assert_eq!(shape.nodes, ids);
+        assert_eq!(shape.link_indices(), (vec![(0, 1), (1, 2)], vec![(2, 3)]));
+    }
+
+    #[test]
+    fn a_selection_shape_keeps_map_order_and_only_the_links_between_its_concepts() {
+        let (graph, [a, b, c, d]) = map();
+        // Picked in another order than the map's.
+        let within = HashSet::from([d, c, b]);
+        let shape = Shape::of(&graph, Some(&within));
+        assert_eq!(shape.nodes, [b, c, d]);
+        // The link from a, outside the selection, is left out, and the rest
+        // count from the first concept of the selection.
+        assert_eq!(shape.link_indices(), (vec![(0, 1)], vec![(1, 2)]));
+
+        let apart = HashSet::from([a, c]);
+        let shape = Shape::of(&graph, Some(&apart));
+        assert_eq!(shape.nodes, [a, c]);
+        assert_eq!(shape.link_indices(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_selection_keeps_the_corner_of_its_box() {
+        let (graph, [a, b, c, _]) = map();
+        let within = HashSet::from([a, b, c]);
+        assert_eq!(corner_of(&graph, Some(&within)), (10., 20.));
+        assert_eq!(corner_of(&graph, None), (0., 0.));
+        assert_eq!(corner_of(&graph, Some(&HashSet::new())), (0., 0.));
+    }
+
+    #[test]
+    fn the_menu_lays_out_the_selection_only_from_two_concepts_up() {
+        let (graph, [a, b, _, _]) = map();
+        let mut open = OpenMap::new(graph);
+        let choice = Choice::Arrange(Arrangement::Tree);
+        assert!(open.layout_job(choice).within.is_none());
+        open.selected = Selection::node(a);
+        assert!(open.layout_job(choice).within.is_none());
+        open.selected = Selection {
+            nodes: HashSet::from([a, b]),
+            link: None,
+        };
+        let job = open.layout_job(choice);
+        assert_eq!(job.choice, choice);
+        assert_eq!(job.within, Some(HashSet::from([a, b])));
     }
 }

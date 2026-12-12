@@ -70,6 +70,7 @@ Shortcuts work when the canvas has focus.
 **Auto-layout** and **Export** are in the header; **New map**, **Import…** and **Settings…** are in the sidebar.
 **Auto-layout** opens a menu of arrangements: top to bottom, bottom to top, left to right, tree, outline, radial (compact, in wide ovals, or spread out in circles with one ring per layer), columns by color label, by state (open, locked, at risk) or by due status (due, new, waiting; one entry for each), connected groups (each group of linked concepts, by prerequisite or related links, laid out on its own and packed in rows, the biggest first), a spiral and a compact grid.
 Most put prerequisites first (an outline only puts a concept after the one it hangs under), and one Undo puts the concepts back.
+With two or more concepts selected, the button reads **Auto-layout selection** and arranges only those, considering only the links between them; they keep the top-left corner of the box they were in, and the view stays where it is (they may land on other concepts if the new arrangement is bigger).
 When you zoom out below 40 %, concept titles are hidden so a big map stays smooth.
 
 ### Concepts
