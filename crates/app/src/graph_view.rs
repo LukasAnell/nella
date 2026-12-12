@@ -56,8 +56,8 @@ const HANDLE_GRAB: f32 = 8.;
 const LINK_GRAB: f32 = 6.;
 /// A related link is drawn as dashes this long, with gaps this long, in
 /// graph units.
-const DASH: f32 = 6.;
-const DASH_GAP: f32 = 4.;
+const DASH: f32 = 10.;
+const DASH_GAP: f32 = 6.;
 
 /// Below this zoom a concept's title is too small to read (a 14-unit font is
 /// under 6 pixels), so it isn't painted.
@@ -1930,12 +1930,12 @@ mod tests {
 
     #[test]
     fn dashes_keep_their_size_on_screen_when_zoomed_out() {
-        // At 100% and above they are 6 units long with a gap of 4.
-        assert_eq!(dash_pattern(1.), (6., 4.));
-        assert_eq!(dash_pattern(3.), (6., 4.));
-        // Below that they grow in graph units, so they stay 6 and 4 pixels.
-        assert_eq!(dash_pattern(0.5), (12., 8.));
-        assert_eq!(dash_pattern(0.25), (24., 16.));
+        // At 100% and above they are 10 units long with a gap of 6.
+        assert_eq!(dash_pattern(1.), (10., 6.));
+        assert_eq!(dash_pattern(3.), (10., 6.));
+        // Below that they grow in graph units, so they stay 10 and 6 pixels.
+        assert_eq!(dash_pattern(0.5), (20., 12.));
+        assert_eq!(dash_pattern(0.25), (40., 24.));
     }
 
     /// Whether two points are within a hundredth of a unit of each other (the
