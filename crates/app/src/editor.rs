@@ -367,6 +367,9 @@ impl OpenMap {
     }
 }
 
+/// Links as pairs of indices into a map's concepts.
+type IndexPairs = Vec<(usize, usize)>;
+
 /// What an auto-layout is computed from: the concepts in map order and the
 /// links between them. Positions don't matter, as the layout replaces them.
 #[derive(Default, PartialEq)]
@@ -393,14 +396,14 @@ impl Shape {
 
     /// The links as `(prerequisite, dependent)` indices into `nodes`, as
     /// `layout::layout` takes them, and the related links as index pairs.
-    fn link_indices(&self) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    fn link_indices(&self) -> (IndexPairs, IndexPairs) {
         let index: HashMap<Uuid, usize> = self
             .nodes
             .iter()
             .enumerate()
             .map(|(i, &id)| (id, i))
             .collect();
-        let indices = |pairs: &[(Uuid, Uuid)]| -> Vec<(usize, usize)> {
+        let indices = |pairs: &[(Uuid, Uuid)]| -> IndexPairs {
             pairs
                 .iter()
                 .filter_map(|(a, b)| Some((*index.get(a)?, *index.get(b)?)))
