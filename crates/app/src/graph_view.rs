@@ -63,6 +63,10 @@ const DASH_GAP: f32 = 6.;
 /// under 6 pixels), so it isn't painted.
 const MIN_TITLE_ZOOM: f32 = 0.4;
 
+/// With at least this many concepts in view they are painted in layers (see
+/// `Scene::paint_map`).
+const LAYER_MIN_CONCEPTS: usize = 200;
+
 /// The length of a dash and of the gap after it, in graph units, at `zoom`:
 /// as long as they are at 100%, but never shorter than that on screen, so a
 /// zoomed-out related link has few dashes, not many tiny ones.
@@ -1327,14 +1331,24 @@ impl Scene {
         let font = window.text_style().font();
         let font_size = 14. * z;
         let line_height = font_size * 1.3;
-        // Selected nodes last, so a dragged node stays on top; `hit_test`
-        // uses the same order.
+        // GPUI works out where each shape goes in the drawing order by
+        // searching the shapes it overlaps, about a microsecond a shape, and a
+        // layer is searched once. So a crowded view hands over its concepts in
+        // layers. Inside a layer shapes are drawn by kind and not in the order
+        // they were painted, which only shows where concepts overlap: a small
+        // view is painted shape by shape.
         let count = self.positions.len();
-        let unselected = (0..count).filter(|&i| !self.selected[i]);
-        let selected = (0..count).filter(|&i| self.selected[i]);
-        for i in unselected.chain(selected) {
+        let layered = self
+            .positions
+            .iter()
+            .filter(|&&at| node_in_view(visible, at))
+            .count()
+            >= LAYER_MIN_CONCEPTS;
+
+        // A concept's box and its title.
+        let mut paint_body = |i: usize, window: &mut Window, cx: &mut App| {
             if !node_in_view(visible, self.positions[i]) {
-                continue;
+                return;
             }
             drawn.nodes += 1;
             let node_origin = view.to_screen(origin, self.positions[i]);
@@ -1387,55 +1401,13 @@ impl Scene {
                 border_style,
             ));
 
-            // A color label is a band inside the left edge, clear of the
-            // outline (which carries the selected, locked and at-risk states).
-            if let Some(tint) = tint
-                && !zoomed_out
-            {
-                // 4 units in from the edge and 6 down, so it clears the
-                // 8-unit title padding and the rounded corners.
-                let width = 4. * z;
-                let color = tint_color(tint, self.colors.dark);
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(node_origin.x + px(4. * z), node_origin.y + px(6. * z)),
-                        size(px(width), px((NODE_H - 12.) * z)),
-                    ),
-                    px(width / 2.),
-                    color,
-                    px(0.),
-                    color,
-                    BorderStyle::Solid,
-                ));
-            }
-
-            // A shaky concept has a dot in its top right corner.
-            if self.shaky[i] {
-                let (dot, inset) = (7. * z, 7. * z);
-                let centre = point(
-                    px(f32::from(node_origin.x) + NODE_W * z - inset),
-                    px(f32::from(node_origin.y) + inset),
-                );
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(centre.x - px(dot / 2.), centre.y - px(dot / 2.)),
-                        size(px(dot), px(dot)),
-                    ),
-                    px(dot / 2.),
-                    self.colors.warning,
-                    px(0.),
-                    self.colors.warning,
-                    BorderStyle::Solid,
-                ));
-            }
-
             // The title field over a concept being renamed draws the text.
             if self.editing == Some(i) {
-                continue;
+                return;
             }
             // Too small to read: not worth shaping a thousand titles.
             if z < MIN_TITLE_ZOOM {
-                continue;
+                return;
             }
 
             // One line: imported titles may contain line breaks, which
@@ -1481,6 +1453,79 @@ impl Scene {
                     cx,
                 )
                 .ok();
+        };
+        // A concept's color band and shaky dot, which sit on its box.
+        let paint_marks = |i: usize, window: &mut Window| {
+            if !node_in_view(visible, self.positions[i]) {
+                return;
+            }
+            let node_origin = view.to_screen(origin, self.positions[i]);
+            let tint = self.tints[i];
+            let zoomed_out = z < MIN_TITLE_ZOOM;
+            // A color label is a band inside the left edge, clear of the
+            // outline (which carries the selected, locked and at-risk states).
+            if let Some(tint) = tint
+                && !zoomed_out
+            {
+                // 4 units in from the edge and 6 down, so it clears the
+                // 8-unit title padding and the rounded corners.
+                let width = 4. * z;
+                let color = tint_color(tint, self.colors.dark);
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(node_origin.x + px(4. * z), node_origin.y + px(6. * z)),
+                        size(px(width), px((NODE_H - 12.) * z)),
+                    ),
+                    px(width / 2.),
+                    color,
+                    px(0.),
+                    color,
+                    BorderStyle::Solid,
+                ));
+            }
+
+            // A shaky concept has a dot in its top right corner.
+            if self.shaky[i] {
+                let (dot, inset) = (7. * z, 7. * z);
+                let centre = point(
+                    px(f32::from(node_origin.x) + NODE_W * z - inset),
+                    px(f32::from(node_origin.y) + inset),
+                );
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(centre.x - px(dot / 2.), centre.y - px(dot / 2.)),
+                        size(px(dot), px(dot)),
+                    ),
+                    px(dot / 2.),
+                    self.colors.warning,
+                    px(0.),
+                    self.colors.warning,
+                    BorderStyle::Solid,
+                ));
+            }
+        };
+        // Selected concepts last, so a dragged one stays on top; `hit_test`
+        // uses the same order. The marks go in a layer of their own above the
+        // boxes, so they can't end up under a box.
+        for selected in [false, true] {
+            let members = || (0..count).filter(move |&i| self.selected[i] == selected);
+            if layered {
+                window.paint_layer(|window| {
+                    for i in members() {
+                        paint_body(i, window, cx);
+                    }
+                });
+                window.paint_layer(|window| {
+                    for i in members() {
+                        paint_marks(i, window);
+                    }
+                });
+            } else {
+                for i in members() {
+                    paint_body(i, window, cx);
+                    paint_marks(i, window);
+                }
+            }
         }
 
         // The selection box, see-through so the concepts it touches show.
