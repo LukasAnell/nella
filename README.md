@@ -61,13 +61,14 @@ A map is a set of concepts. A link points from a prerequisite to the concept tha
 | Select      | Click; Ctrl+click or Ctrl+drag for several (Cmd on a Mac)     |
 | Move        | Drag a concept or the selection                               |
 | Pan / zoom  | Drag empty canvas / mouse wheel                               |
+| Fit view    | **Fit** in the header (the whole map, up to 100 %)            |
 | Delete      | Delete or Backspace, or right-click                           |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y                               |
 | Select all  | Ctrl+A                                                        |
 
 Shortcuts work when the canvas has focus.
 **Auto-layout** and **Export** are in the header; **New map**, **Import…** and **Settings…** are in the sidebar.
-**Auto-layout** opens a menu of arrangements: top to bottom, bottom to top, left to right, tree, outline, radial (compact, or spread out with one ring per layer), one column per color label, a spiral and a compact grid.
+**Auto-layout** opens a menu of arrangements: top to bottom, bottom to top, left to right, tree, outline, radial (compact, or spread out with one ring per layer), one column per color label, connected groups (each group of linked concepts laid out on its own and packed in rows, the biggest first), a spiral and a compact grid.
 Most put prerequisites first (an outline only puts a concept after the one it hangs under), and one Undo puts the concepts back.
 When you zoom out below 40 %, concept titles are hidden so a big map stays smooth.
 
