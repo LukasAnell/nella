@@ -194,7 +194,14 @@ fn path_in_view(view: Rect, points: &[Pos]) -> bool {
 /// Whether the straight piece from `a` to `b` touches `view` (with
 /// [`CULL_MARGIN`] to spare), by clipping it to the rectangle one side at a
 /// time (Liang and Barsky).
-fn segment_in_view(((left, top), (right, bottom)): Rect, a: Pos, b: Pos) -> bool {
+fn segment_in_view(view: Rect, a: Pos, b: Pos) -> bool {
+    clip_segment(view, a, b).is_some()
+}
+
+/// The part of the straight piece from `a` to `b` inside `view` (with
+/// [`CULL_MARGIN`] to spare), as the shares `(enter, leave)` of its length
+/// where it comes in and goes out; `None` if it misses the view.
+fn clip_segment(((left, top), (right, bottom)): Rect, a: Pos, b: Pos) -> Option<(f32, f32)> {
     let (left, top) = (left - CULL_MARGIN, top - CULL_MARGIN);
     let (right, bottom) = (right + CULL_MARGIN, bottom + CULL_MARGIN);
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -209,7 +216,7 @@ fn segment_in_view(((left, top), (right, bottom)): Rect, a: Pos, b: Pos) -> bool
         if toward == 0. {
             // Parallel to this side: in or out for good.
             if room < 0. {
-                return false;
+                return None;
             }
         } else {
             let share = room / toward;
@@ -219,11 +226,41 @@ fn segment_in_view(((left, top), (right, bottom)): Rect, a: Pos, b: Pos) -> bool
                 leave = leave.min(share);
             }
             if enter > leave {
-                return false;
+                return None;
             }
         }
     }
-    true
+    Some((enter, leave))
+}
+
+/// The dashes of the straight line from `from` to `to` that may touch `view`,
+/// as `(start, end)` distances along the line, in order. Dashes begin every
+/// `dash + gap` from `from` whether or not they are shown, so the pattern
+/// stays put when the view moves. A related link can be thousands of units
+/// long, with most of it off screen: only the stretch that crosses the view
+/// is cut into dashes.
+fn dashes_in_view(
+    view: Rect,
+    from: Pos,
+    to: Pos,
+    (dash, gap): (f32, f32),
+) -> impl Iterator<Item = (f32, f32)> {
+    let length = distance2(from, to).sqrt();
+    let period = dash + gap;
+    let stretch = if length > f32::EPSILON {
+        clip_segment(view, from, to)
+    } else {
+        None
+    };
+    // The first dash to show is the one that starts at or before where the
+    // line comes into view; none start at or after where it goes out.
+    let (first, until) = stretch.map_or((0, 0.), |(enter, leave)| {
+        ((enter * length / period).floor() as u32, leave * length)
+    });
+    (first..)
+        .map(move |k| k as f32 * period)
+        .take_while(move |&start| start < until)
+        .map(move |start| (start, (start + dash).min(length)))
 }
 
 /// Topmost node under a graph-space point, in paint order: selected nodes
@@ -771,7 +808,10 @@ impl Batch {
 
     /// A related link: a dashed straight line between two points in graph
     /// space, without an arrowhead.
-    fn add_dashes(&mut self, (from, to): (Pos, Pos)) {
+    ///
+    /// Only the dashes that may touch `visible` (graph space) are built: the
+    /// rest of a long link is off screen.
+    fn add_dashes(&mut self, (from, to): (Pos, Pos), visible: Rect) {
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
         let length = (dx * dx + dy * dy).sqrt();
         if length <= f32::EPSILON {
@@ -779,15 +819,11 @@ impl Batch {
         }
         let at = |d: f32| (from.0 + dx * d / length, from.1 + dy * d / length);
         let (view, origin) = (self.view, self.origin);
-        let (dash, gap) = dash_pattern(view.zoom);
-        let mut start = 0.;
-        while start < length {
-            let end = (start + dash).min(length);
+        for (start, end) in dashes_in_view(visible, from, to, dash_pattern(view.zoom)) {
             self.lines.move_to(view.to_screen(origin, at(start)));
             self.lines.line_to(view.to_screen(origin, at(end)));
-            start += dash + gap;
+            self.has_lines = true;
         }
-        self.has_lines = true;
         self.links += 1;
     }
 
@@ -1089,10 +1125,11 @@ impl Scene {
         ends: (Pos, Pos),
         color: Hsla,
         width: f32,
+        visible: Rect,
         window: &mut Window,
     ) {
         let mut batch = Batch::new(self.viewport, origin, width);
-        batch.add_dashes(ends);
+        batch.add_dashes(ends, visible);
         batch.paint(color, window);
     }
 
@@ -1230,7 +1267,7 @@ impl Scene {
                 continue;
             }
             if kind == EdgeKind::Related {
-                ordinary.add_dashes((path[0], path[1]));
+                ordinary.add_dashes((path[0], path[1]), visible);
             } else {
                 ordinary.add_link(&path);
             }
@@ -1241,7 +1278,7 @@ impl Scene {
         ordinary.paint(self.colors.edge, window);
         for (path, kind, color, width) in highlighted {
             if kind == EdgeKind::Related {
-                self.paint_dashed(origin, (path[0], path[1]), color, width, window);
+                self.paint_dashed(origin, (path[0], path[1]), color, width, visible, window);
             } else {
                 self.paint_link(origin, &path, color, width, window);
             }
@@ -1434,7 +1471,7 @@ impl Scene {
                 };
                 // From the side of the concept nearest to where it is going.
                 let start = nearest_side(LinkEnds::Anywhere, true, from, end).0;
-                self.paint_dashed(origin, (start, end), color, 2., window);
+                self.paint_dashed(origin, (start, end), color, 2., visible, window);
             } else {
                 // Over an allowed target it shows the link as it will be
                 // drawn; otherwise it follows the pointer, in a straight
@@ -1492,9 +1529,9 @@ mod tests {
     // `gpui_kit::*`), which then takes the place of `#[test]`.
     use super::{
         FADE_FLOOR, FADE_FULL_AT, HandleSide, LOOP, LinkEnds, LinkOptions, LinkStyle, NODE_H,
-        NODE_W, Pos, Side, Viewport, anchors, curve_steps, dash_pattern, fade, handle_at,
-        head_corners, link_gesture, link_in_view, link_path, link_path_steps, node_in_view,
-        path_in_view, split_arrow, tint_color,
+        NODE_W, Pos, Side, Viewport, anchors, curve_steps, dash_pattern, dashes_in_view, fade,
+        handle_at, head_corners, link_gesture, link_in_view, link_path, link_path_steps,
+        node_in_view, path_in_view, split_arrow, tint_color,
     };
     use nella_core::model::{EdgeKind, MapGraph, Node, Tint};
 
@@ -1859,6 +1896,75 @@ mod tests {
         // Below that they grow in graph units, so they stay 6 and 4 pixels.
         assert_eq!(dash_pattern(0.5), (12., 8.));
         assert_eq!(dash_pattern(0.25), (24., 16.));
+    }
+
+    #[test]
+    fn a_line_inside_the_view_keeps_all_its_dashes() {
+        let view = ((0., 0.), (1000., 1000.));
+        let dashes: Vec<_> = dashes_in_view(view, (0., 0.), (95., 0.), (6., 4.)).collect();
+        // One every 10 units, the last cut short where the line ends.
+        assert_eq!(dashes.len(), 10);
+        assert_eq!(dashes[0], (0., 6.));
+        assert_eq!(dashes[9], (90., 95.));
+    }
+
+    #[test]
+    fn a_long_line_is_dashed_only_where_it_crosses_the_view() {
+        let view = ((0., 0.), (100., 100.));
+        let dashes: Vec<_> =
+            dashes_in_view(view, (-50_000., 50.), (50_000., 50.), (6., 4.)).collect();
+        // The view and its margin are 116 units wide: about a dozen dashes,
+        // not ten thousand.
+        assert!((11..=13).contains(&dashes.len()), "{} dashes", dashes.len());
+        // They sit where they would with the whole line dashed: a whole
+        // number of periods from its start.
+        for &(start, _) in &dashes {
+            assert_eq!(start % 10., 0.);
+        }
+        // The one that reaches into the view from outside is kept.
+        let at_left_edge = 50_000. - 8.;
+        assert!(dashes[0].0 <= at_left_edge && dashes[0].1 >= at_left_edge - 10.);
+    }
+
+    #[test]
+    fn clipping_a_slanted_line_drops_only_dashes_off_screen() {
+        let (from, to) = ((-3_000., -2_000.), (4_000., 3_000.));
+        let pattern = (6., 4.);
+        let view = ((0., 0.), (500., 400.));
+        let everywhere = ((-1e6, -1e6), (1e6, 1e6));
+        let all: Vec<_> = dashes_in_view(everywhere, from, to, pattern).collect();
+        let shown: Vec<_> = dashes_in_view(view, from, to, pattern).collect();
+        assert!(shown.len() < all.len() / 10);
+        // Every dash shown is one of the whole line's own.
+        for dash in &shown {
+            assert!(all.contains(dash));
+        }
+        // Every dash of the whole line that lies in the view is shown.
+        let length = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
+        let at = |d: f32| {
+            (
+                from.0 + (to.0 - from.0) * d / length,
+                from.1 + (to.1 - from.1) * d / length,
+            )
+        };
+        let inside = |(x, y): Pos| (0. ..=500.).contains(&x) && (0. ..=400.).contains(&y);
+        for &(start, end) in &all {
+            if inside(at(start)) && inside(at(end)) {
+                assert!(shown.contains(&(start, end)), "{start}..{end} missing");
+            }
+        }
+        assert!(shown.iter().any(|&(start, _)| inside(at(start))));
+    }
+
+    #[test]
+    fn a_line_that_misses_the_view_or_has_no_length_has_no_dashes() {
+        let view = ((0., 0.), (100., 100.));
+        let pattern = (6., 4.);
+        assert_eq!(
+            dashes_in_view(view, (200., 200.), (5_000., 300.), pattern).count(),
+            0
+        );
+        assert_eq!(dashes_in_view(view, (5., 5.), (5., 5.), pattern).count(), 0);
     }
 
     #[test]
