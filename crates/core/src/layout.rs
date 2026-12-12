@@ -197,7 +197,8 @@ pub enum Arrangement {
     LeftToRight,
     /// A tidy tree: each concept hangs under its deepest prerequisite (the
     /// first one if several are as deep), siblings side by side, a parent
-    /// centred over its children and subtrees packed close together.
+    /// centred over its children and subtrees packed close together. Many
+    /// roots wrap into bands, one below the other, like a wide layer.
     Tree,
     /// A list, one concept per row, each indented under its parent as in
     /// [`Arrangement::Tree`], in columns if it is long. Unlinked concepts
@@ -463,7 +464,9 @@ fn tree_children(node_count: usize, edges: &[(usize, usize)], depth: &[usize]) -
 /// first, with loops instead of recursion, so a long chain can't overflow
 /// the stack; the cost is the number of nodes times the depth of the tree.
 /// A node's layer is the same as in [`layout`], so prerequisites are always
-/// above their dependents. Unlinked nodes are placed as in [`layout`].
+/// above their dependents. The roots' trees go side by side in bands about as
+/// wide as a wrapped layer of [`layout`]. Unlinked nodes are placed as in
+/// [`layout`].
 fn tree(
     node_count: usize,
     edges: &[(usize, usize)],
@@ -493,14 +496,42 @@ fn tree(
         }
         contours[n] = contour;
     }
-    let (root_xs, _) = place_subtrees(&roots, &mut contours, step);
+    // The whole trees of the roots go in bands, each about as wide as a
+    // wrapped layer of `layout`, one band below the other; a map with many
+    // roots would otherwise be one very long row. A band is cut by the sum of
+    // the trees' widths, which is at least as wide as they end up packed.
+    let band_width = row_width(node_count, spacing) as f32 * step;
     let mut x = vec![0f32; node_count];
-    for (&root, &root_x) in roots.iter().zip(&root_xs) {
-        x[root] = root_x;
+    // The layer a node's band starts at.
+    let mut band_top = vec![0usize; node_count];
+    let mut top = 0;
+    let mut first = 0;
+    while first < roots.len() {
+        let mut end = first;
+        let mut width = 0.;
+        while end < roots.len() {
+            let w = contour_width(&contours[roots[end]]) + step;
+            if end > first && width + w > band_width {
+                break;
+            }
+            width += w;
+            end += 1;
+        }
+        let band = &roots[first..end];
+        let height = band.iter().map(|&r| contours[r].len()).max().unwrap_or(0);
+        let (xs, merged) = place_subtrees(band, &mut contours, step);
+        let left = merged.iter().map(|m| m.0).fold(f32::MAX, f32::min);
+        for (&root, &root_x) in band.iter().zip(&xs) {
+            x[root] = root_x - left;
+            band_top[root] = top;
+        }
+        top += height;
+        first = end;
     }
     for &n in order.iter().rev() {
         for &child in &children[n] {
             x[child] = x[n] + across[child];
+            band_top[child] = band_top[n];
         }
     }
 
@@ -508,7 +539,7 @@ fn tree(
     let step_y = spacing.node_height + spacing.gap_y;
     let mut positions = vec![(0., 0.); node_count];
     for &n in &order {
-        positions[n] = (x[n] - min_x, depth[n] as f32 * step_y);
+        positions[n] = (x[n] - min_x, (band_top[n] + depth[n]) as f32 * step_y);
     }
     let right = order
         .iter()
@@ -519,10 +550,17 @@ fn tree(
     } else {
         right + 2. * spacing.gap_x
     };
-    let below = layers.len() as f32 * step_y;
+    let below = top as f32 * step_y;
     let wrap = row_width(node_count, spacing);
     place_unlinked(&mut positions, &unlinked, beside, below, wrap, spacing);
     Ok(positions)
+}
+
+/// How far apart the outermost nodes of a subtree are across (0 for one node).
+fn contour_width(contour: &[(f32, f32)]) -> f32 {
+    let left = contour.iter().map(|c| c.0).fold(f32::MAX, f32::min);
+    let right = contour.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+    right - left
 }
 
 /// A column of a long outline holds at least this many rows.
@@ -1110,6 +1148,41 @@ mod tests {
         let mut by_x: Vec<usize> = (2..6).collect();
         by_x.sort_by(|&a, &b| pos[a].0.total_cmp(&pos[b].0));
         assert_eq!(by_x, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn tree_wraps_many_roots_into_bands() {
+        let s = Spacing::default();
+        // 300 roots with two children each, side by side they would be 600
+        // columns wide.
+        let n = 900;
+        let edges: Vec<_> = (0..300)
+            .flat_map(|k| [(3 * k, 3 * k + 1), (3 * k, 3 * k + 2)])
+            .collect();
+        let pos = arrange(Arrangement::Tree, n, &edges, &s).unwrap();
+        assert_no_overlap(&pos, &s);
+        let step = s.node_width + s.gap_x;
+        let widest = pos.iter().map(|p| p.0).fold(0., f32::max);
+        assert!(widest <= row_width(n, &s) as f32 * step, "{widest} wide");
+        let tallest = pos.iter().map(|p| p.1).fold(0., f32::max);
+        assert!(tallest > 2. * (s.node_height + s.gap_y), "one band only");
+        for &(a, b) in &edges {
+            assert!(pos[a].1 < pos[b].1, "{a} should be above {b}");
+            // A tree stays whole: its children are in the root's band.
+            assert!((pos[b].0 - pos[a].0).abs() <= step);
+        }
+        // Every band starts at the left edge.
+        assert!(pos.iter().any(|p| p.0 == 0.));
+    }
+
+    #[test]
+    fn tree_keeps_a_single_wide_tree_in_one_band() {
+        let s = Spacing::default();
+        // One root with 60 children is wider than a band but can't be cut.
+        let edges: Vec<_> = (1..61).map(|i| (0, i)).collect();
+        let pos = arrange(Arrangement::Tree, 61, &edges, &s).unwrap();
+        assert!(pos[1..].iter().all(|p| p.1 == pos[1].1));
+        assert!(pos[0].1 < pos[1].1);
     }
 
     #[test]
