@@ -215,6 +215,11 @@ pub enum Arrangement {
     /// together. The groups come from [`arrange_grouped`]; the app uses the
     /// color labels. With no groups there is one lane.
     ByGroup,
+    /// Each connected group of concepts (linked by prerequisites, directly or
+    /// through others) is laid out as in [`Arrangement::TopDown`] and the
+    /// groups are packed side by side, the biggest first, with a wider gap
+    /// between groups than inside one. Unlinked concepts go last.
+    Clusters,
     /// All concepts in reading order (prerequisites first) along a spiral
     /// that starts in the middle: compact, with no gaps for layers.
     Spiral,
@@ -225,7 +230,7 @@ pub enum Arrangement {
 
 impl Arrangement {
     /// Every arrangement, in the order a menu lists them.
-    pub const ALL: [Arrangement; 10] = [
+    pub const ALL: [Arrangement; 11] = [
         Arrangement::TopDown,
         Arrangement::BottomUp,
         Arrangement::LeftToRight,
@@ -234,6 +239,7 @@ impl Arrangement {
         Arrangement::Radial,
         Arrangement::RadialSpread,
         Arrangement::ByGroup,
+        Arrangement::Clusters,
         Arrangement::Spiral,
         Arrangement::Grid,
     ];
@@ -288,6 +294,7 @@ pub fn arrange_grouped(
         Arrangement::Radial => radial(node_count, edges, spacing, false),
         Arrangement::RadialSpread => radial(node_count, edges, spacing, true),
         Arrangement::ByGroup => lanes(node_count, edges, groups, spacing),
+        Arrangement::Clusters => clusters(node_count, edges, spacing),
         Arrangement::Spiral => spiral(node_count, edges, spacing),
         Arrangement::Grid => grid(node_count, edges, spacing),
     }
@@ -561,6 +568,91 @@ fn contour_width(contour: &[(f32, f32)]) -> f32 {
     let left = contour.iter().map(|c| c.0).fold(f32::MAX, f32::min);
     let right = contour.iter().map(|c| c.1).fold(f32::MIN, f32::max);
     right - left
+}
+
+/// The root of `n`'s set in `parent`, a union-find forest; shortens the paths
+/// it walks.
+fn find_root(parent: &mut [usize], mut n: usize) -> usize {
+    while parent[n] != n {
+        parent[n] = parent[parent[n]];
+        n = parent[n];
+    }
+    n
+}
+
+/// Connected groups (see [`Arrangement::Clusters`]). Each group is laid out
+/// by [`layout`] on its own, so prerequisites are above their dependents, and
+/// the groups are packed in rows (shelves) as wide as a wrapped layer, the
+/// biggest first (the first in map order on a tie). Unlinked nodes are placed
+/// as in [`layout`].
+fn clusters(
+    node_count: usize,
+    edges: &[(usize, usize)],
+    spacing: &Spacing,
+) -> Result<Vec<Pos>, LayoutError> {
+    // Checks the links and finds the nodes with none.
+    let Layers { unlinked, .. } = layered(node_count, edges)?;
+    let mut parent: Vec<usize> = (0..node_count).collect();
+    for &(a, b) in edges {
+        let (ra, rb) = (find_root(&mut parent, a), find_root(&mut parent, b));
+        // The smaller index becomes the root, so a group is named by its
+        // first node.
+        parent[ra.max(rb)] = ra.min(rb);
+    }
+    let mut is_unlinked = vec![false; node_count];
+    for &n in &unlinked {
+        is_unlinked[n] = true;
+    }
+    let mut by_root: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    for n in (0..node_count).filter(|&n| !is_unlinked[n]) {
+        let root = find_root(&mut parent, n);
+        by_root[root].push(n);
+    }
+    let mut groups: Vec<Vec<usize>> = by_root.into_iter().filter(|g| !g.is_empty()).collect();
+    // A stable sort keeps map order among groups of one size.
+    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+
+    // Which group a node is in and where in it, then each group's own links.
+    let mut slot = vec![(0, 0); node_count];
+    for (g, members) in groups.iter().enumerate() {
+        for (k, &n) in members.iter().enumerate() {
+            slot[n] = (g, k);
+        }
+    }
+    let mut group_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); groups.len()];
+    for &(a, b) in edges {
+        group_edges[slot[a].0].push((slot[a].1, slot[b].1));
+    }
+
+    let step_x = spacing.node_width + spacing.gap_x;
+    let wrap = row_width(node_count, spacing);
+    let limit = wrap as f32 * step_x;
+    let gap = 2. * spacing.gap_x;
+    let mut positions = vec![(0., 0.); node_count];
+    let (mut x, mut y, mut row_height, mut right) = (0f32, 0f32, 0f32, 0f32);
+    for (members, links) in groups.iter().zip(&group_edges) {
+        let local = layout(members.len(), links, spacing)?;
+        let width = local.iter().map(|p| p.0).fold(0., f32::max) + spacing.node_width;
+        let height = local.iter().map(|p| p.1).fold(0., f32::max) + spacing.node_height;
+        if x > 0. && x + width > limit {
+            y += row_height + gap;
+            x = 0.;
+            row_height = 0.;
+        }
+        for (&n, &(px, py)) in members.iter().zip(&local) {
+            positions[n] = (x + px, y + py);
+        }
+        right = right.max(x + width);
+        x += width + gap;
+        row_height = row_height.max(height);
+    }
+    let (beside, below) = if groups.is_empty() {
+        (0., 0.)
+    } else {
+        (right + 2. * spacing.gap_x, y + row_height + gap)
+    };
+    place_unlinked(&mut positions, &unlinked, beside, below, wrap, spacing);
+    Ok(positions)
 }
 
 /// A column of a long outline holds at least this many rows.
@@ -1183,6 +1275,69 @@ mod tests {
         let pos = arrange(Arrangement::Tree, 61, &edges, &s).unwrap();
         assert!(pos[1..].iter().all(|p| p.1 == pos[1].1));
         assert!(pos[0].1 < pos[1].1);
+    }
+
+    /// The left, top, right and bottom of the boxes of `nodes`.
+    fn bounds(pos: &[Pos], nodes: &[usize], s: &Spacing) -> (f32, f32, f32, f32) {
+        let xs = nodes.iter().map(|&n| pos[n].0);
+        let ys = nodes.iter().map(|&n| pos[n].1);
+        (
+            xs.clone().fold(f32::MAX, f32::min),
+            ys.clone().fold(f32::MAX, f32::min),
+            xs.fold(f32::MIN, f32::max) + s.node_width,
+            ys.fold(f32::MIN, f32::max) + s.node_height,
+        )
+    }
+
+    #[test]
+    fn clusters_keep_each_connected_group_apart_and_together() {
+        let s = Spacing::default();
+        // Groups {0, 1} and {2, 3, 4, 5} (4 requires 2 and 3, 5 requires 4),
+        // and 6 on its own. 5 and 2 are joined only through others.
+        let edges = [(0, 1), (2, 4), (3, 4), (4, 5)];
+        let pos = arrange(Arrangement::Clusters, 7, &edges, &s).unwrap();
+        let (al, at, ar, ab) = bounds(&pos, &[0, 1], &s);
+        let (bl, bt, br, bb) = bounds(&pos, &[2, 3, 4, 5], &s);
+        let gap = s.gap_x;
+        let apart = ar + gap <= bl || br + gap <= al || ab + gap <= bt || bb + gap <= at;
+        assert!(apart, "the two groups' boxes touch or overlap");
+        for &(a, b) in &edges {
+            assert!(pos[a].1 < pos[b].1, "{a} should be above {b}");
+        }
+    }
+
+    #[test]
+    fn clusters_put_the_biggest_group_first() {
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::Clusters, 5, &[(0, 1), (2, 3), (3, 4)], &s).unwrap();
+        // {2, 3, 4} is bigger than {0, 1}, so it has the corner.
+        assert_eq!(pos[2], (0., 0.));
+        assert!(pos[0].0 > pos[2].0 || pos[0].1 > pos[2].1);
+    }
+
+    #[test]
+    fn clusters_wrap_into_rows_of_groups() {
+        let s = Spacing::default();
+        // 200 pairs: 200 groups side by side would be far wider than a layer.
+        let n = 400;
+        let edges: Vec<_> = (0..200).map(|k| (2 * k, 2 * k + 1)).collect();
+        let pos = arrange(Arrangement::Clusters, n, &edges, &s).unwrap();
+        assert_no_overlap(&pos, &s);
+        let step = s.node_width + s.gap_x;
+        let widest = pos.iter().map(|p| p.0).fold(0., f32::max);
+        assert!(widest <= row_width(n, &s) as f32 * step, "{widest} wide");
+        let tallest = pos.iter().map(|p| p.1).fold(0., f32::max);
+        assert!(tallest > 2. * (s.node_height + s.gap_y), "one row only");
+        for &(a, b) in &edges {
+            assert!(pos[a].1 < pos[b].1, "{a} should be above {b}");
+        }
+    }
+
+    #[test]
+    fn clusters_with_no_links_are_the_unlinked_grid() {
+        let s = Spacing::default();
+        let pos = arrange(Arrangement::Clusters, 4, &[], &s).unwrap();
+        assert_eq!(pos, layout(4, &[], &s).unwrap());
     }
 
     #[test]
