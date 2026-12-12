@@ -215,10 +215,11 @@ pub enum Arrangement {
     /// together. The groups come from [`arrange_grouped`]; the app uses the
     /// color labels. With no groups there is one lane.
     ByGroup,
-    /// Each connected group of concepts (linked by prerequisites, directly or
-    /// through others) is laid out as in [`Arrangement::TopDown`] and the
+    /// Each connected group of concepts (linked by prerequisites or related
+    /// links, directly or through others) is laid out as in
+    /// [`Arrangement::TopDown`] (only prerequisites make layers) and the
     /// groups are packed side by side, the biggest first, with a wider gap
-    /// between groups than inside one. Unlinked concepts go last.
+    /// between groups than inside one. Concepts with no link go last.
     Clusters,
     /// All concepts in reading order (prerequisites first) along a spiral
     /// that starts in the middle: compact, with no gaps for layers.
@@ -255,16 +256,19 @@ pub fn arrange(
     edges: &[(usize, usize)],
     spacing: &Spacing,
 ) -> Result<Vec<Pos>, LayoutError> {
-    arrange_grouped(arrangement, node_count, edges, &[], spacing)
+    arrange_grouped(arrangement, node_count, edges, &[], &[], spacing)
 }
 
-/// Like [`arrange`], with a group number for each node (`groups[i]` for node
-/// `i`; a missing entry is group 0). Only `ByGroup` looks at them: it makes a
-/// lane for each number that is used, in increasing order.
+/// Like [`arrange`], with the related links (pairs of node indices, either
+/// way round) and a group number for each node (`groups[i]` for node `i`; a
+/// missing entry is group 0). Only `Clusters` looks at the related links: they
+/// join concepts into one group. Only `ByGroup` looks at the group numbers: it
+/// makes a lane for each number that is used, in increasing order.
 pub fn arrange_grouped(
     arrangement: Arrangement,
     node_count: usize,
     edges: &[(usize, usize)],
+    related: &[(usize, usize)],
     groups: &[usize],
     spacing: &Spacing,
 ) -> Result<Vec<Pos>, LayoutError> {
@@ -294,7 +298,7 @@ pub fn arrange_grouped(
         Arrangement::Radial => radial(node_count, edges, spacing, false),
         Arrangement::RadialSpread => radial(node_count, edges, spacing, true),
         Arrangement::ByGroup => lanes(node_count, edges, groups, spacing),
-        Arrangement::Clusters => clusters(node_count, edges, spacing),
+        Arrangement::Clusters => clusters(node_count, edges, related, spacing),
         Arrangement::Spiral => spiral(node_count, edges, spacing),
         Arrangement::Grid => grid(node_count, edges, spacing),
     }
@@ -580,31 +584,37 @@ fn find_root(parent: &mut [usize], mut n: usize) -> usize {
     n
 }
 
-/// Connected groups (see [`Arrangement::Clusters`]). Each group is laid out
-/// by [`layout`] on its own, so prerequisites are above their dependents, and
-/// the groups are packed in rows (shelves) as wide as a wrapped layer, the
-/// biggest first (the first in map order on a tie). Unlinked nodes are placed
-/// as in [`layout`].
+/// Connected groups (see [`Arrangement::Clusters`]). A related link joins
+/// two nodes into one group but is no layer's business: each group is laid out
+/// by [`layout`] on its own with its prerequisite links, so prerequisites are
+/// above their dependents (a node with only related links sits in the group's
+/// grid of unlinked nodes), and the groups are packed in rows (shelves) as
+/// wide as a wrapped layer, the biggest first (the first in map order on a
+/// tie). Nodes with no link at all are placed as in [`layout`].
 fn clusters(
     node_count: usize,
     edges: &[(usize, usize)],
+    related: &[(usize, usize)],
     spacing: &Spacing,
 ) -> Result<Vec<Pos>, LayoutError> {
-    // Checks the links and finds the nodes with none.
-    let Layers { unlinked, .. } = layered(node_count, edges)?;
+    // Checks the prerequisite links, and then the related ones.
+    layered(node_count, edges)?;
+    if let Some(&(from, to)) = related.iter().find(|&&(a, b)| a.max(b) >= node_count) {
+        return Err(LayoutError::EdgeOutOfRange { from, to });
+    }
     let mut parent: Vec<usize> = (0..node_count).collect();
-    for &(a, b) in edges {
+    let mut linked = vec![false; node_count];
+    for &(a, b) in edges.iter().chain(related) {
+        linked[a] = true;
+        linked[b] = true;
         let (ra, rb) = (find_root(&mut parent, a), find_root(&mut parent, b));
         // The smaller index becomes the root, so a group is named by its
         // first node.
         parent[ra.max(rb)] = ra.min(rb);
     }
-    let mut is_unlinked = vec![false; node_count];
-    for &n in &unlinked {
-        is_unlinked[n] = true;
-    }
+    let unlinked: Vec<usize> = (0..node_count).filter(|&n| !linked[n]).collect();
     let mut by_root: Vec<Vec<usize>> = vec![Vec::new(); node_count];
-    for n in (0..node_count).filter(|&n| !is_unlinked[n]) {
+    for n in (0..node_count).filter(|&n| linked[n]) {
         let root = find_root(&mut parent, n);
         by_root[root].push(n);
     }
@@ -1341,6 +1351,67 @@ mod tests {
     }
 
     #[test]
+    fn clusters_join_groups_that_only_a_related_link_connects() {
+        let s = Spacing::default();
+        let edges = [(0, 1), (2, 3)];
+        // Apart, the two pairs are two groups with the wide gap between them.
+        let apart = arrange(Arrangement::Clusters, 4, &edges, &s).unwrap();
+        let wide = s.node_width + 2. * s.gap_x;
+        assert!(((apart[2].0 - apart[0].0).abs() - wide).abs() < 1e-3);
+        // A related link makes them one group: side by side in the layers.
+        let joined = arrange_grouped(Arrangement::Clusters, 4, &edges, &[(1, 2)], &[], &s).unwrap();
+        let near = s.node_width + s.gap_x;
+        assert!(((joined[2].0 - joined[0].0).abs() - near).abs() < 1e-3);
+        for &(a, b) in &edges {
+            assert!(joined[a].1 < joined[b].1, "{a} should be above {b}");
+        }
+    }
+
+    #[test]
+    fn clusters_keep_concepts_with_only_related_links_with_their_partners() {
+        let s = Spacing::default();
+        // 0 and 1 are related and nothing else; 2 to 4 are a chain; 5 has no
+        // link at all.
+        let pos = arrange_grouped(
+            Arrangement::Clusters,
+            6,
+            &[(2, 3), (3, 4)],
+            &[(0, 1)],
+            &[],
+            &s,
+        )
+        .unwrap();
+        assert_no_overlap(&pos, &s);
+        assert!((pos[0].1 - pos[1].1).abs() < 1e-3);
+        assert!(((pos[1].0 - pos[0].0).abs() - (s.node_width + s.gap_x)).abs() < 1e-3);
+        // The loose concept comes after every group.
+        assert!(pos[5].0 > pos[0].0.max(pos[1].0).max(pos[4].0));
+    }
+
+    #[test]
+    fn only_clusters_look_at_related_links() {
+        let s = Spacing::default();
+        let edges = sample_dag(50, 6);
+        let related = [(0, 49), (10, 20)];
+        for arrangement in Arrangement::ALL {
+            let with = arrange_grouped(arrangement, 50, &edges, &related, &[], &s);
+            if arrangement == Arrangement::Clusters {
+                assert_ne!(with, arrange(arrangement, 50, &edges, &s));
+            } else {
+                assert_eq!(
+                    with,
+                    arrange(arrangement, 50, &edges, &s),
+                    "{arrangement:?}"
+                );
+            }
+        }
+        assert_eq!(
+            arrange_grouped(Arrangement::Clusters, 2, &[], &[(0, 5)], &[], &s),
+            Err(LayoutError::EdgeOutOfRange { from: 0, to: 5 })
+        );
+    }
+
+    #[test]
     fn tree_handles_a_long_chain() {
         let n = 2_000;
         let edges: Vec<_> = (1..n).map(|i| (i - 1, i)).collect();
@@ -1459,7 +1530,7 @@ mod tests {
         let s = Spacing::default();
         let edges = sample_dag(50, 6);
         let groups: Vec<usize> = (0..50).map(|n| n % 3).collect();
-        let pos = arrange_grouped(Arrangement::ByGroup, 50, &edges, &groups, &s).unwrap();
+        let pos = arrange_grouped(Arrangement::ByGroup, 50, &edges, &[], &groups, &s).unwrap();
         assert_no_overlap(&pos, &s);
         // Layers are shared, so a prerequisite is above its dependents even
         // in another lane.
@@ -1481,10 +1552,10 @@ mod tests {
     fn lanes_follow_the_order_of_the_group_numbers_not_their_size() {
         let s = Spacing::default();
         // Groups 9, 5, 9: the lane of 5 comes first.
-        let pos = arrange_grouped(Arrangement::ByGroup, 3, &[], &[9, 5, 9], &s).unwrap();
+        let pos = arrange_grouped(Arrangement::ByGroup, 3, &[], &[], &[9, 5, 9], &s).unwrap();
         assert!(pos[1].0 + s.node_width < pos[0].0.min(pos[2].0));
         // No groups at all is one lane.
-        let one = arrange_grouped(Arrangement::ByGroup, 3, &[], &[], &s).unwrap();
+        let one = arrange_grouped(Arrangement::ByGroup, 3, &[], &[], &[], &s).unwrap();
         assert!(one.iter().all(|p| p.0 < 2. * (s.node_width + s.gap_x)));
     }
 

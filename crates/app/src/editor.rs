@@ -373,6 +373,7 @@ impl OpenMap {
 struct Shape {
     nodes: Vec<Uuid>,
     links: Vec<(Uuid, Uuid)>,
+    related: Vec<(Uuid, Uuid)>,
 }
 
 impl Shape {
@@ -383,22 +384,29 @@ impl Shape {
                 .requires_edges()
                 .map(|e| (e.from_node, e.to_node))
                 .collect(),
+            related: graph
+                .related_edges()
+                .map(|e| (e.from_node, e.to_node))
+                .collect(),
         }
     }
 
     /// The links as `(prerequisite, dependent)` indices into `nodes`, as
-    /// `layout::layout` takes them.
-    fn link_indices(&self) -> Vec<(usize, usize)> {
+    /// `layout::layout` takes them, and the related links as index pairs.
+    fn link_indices(&self) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
         let index: HashMap<Uuid, usize> = self
             .nodes
             .iter()
             .enumerate()
             .map(|(i, &id)| (id, i))
             .collect();
-        self.links
-            .iter()
-            .filter_map(|(from, to)| Some((*index.get(from)?, *index.get(to)?)))
-            .collect()
+        let indices = |pairs: &[(Uuid, Uuid)]| -> Vec<(usize, usize)> {
+            pairs
+                .iter()
+                .filter_map(|(a, b)| Some((*index.get(a)?, *index.get(b)?)))
+                .collect()
+        };
+        (indices(&self.links), indices(&self.related))
     }
 }
 
@@ -1032,7 +1040,8 @@ impl Editor {
             return;
         };
         let shape = Shape::of(&open.graph);
-        let (count, links) = (shape.nodes.len(), shape.link_indices());
+        let count = shape.nodes.len();
+        let (links, related) = shape.link_indices();
         let spacing = Spacing {
             node_width: NODE_W,
             node_height: NODE_H,
@@ -1047,7 +1056,7 @@ impl Editor {
             .map(|n| n.color.map_or(Tint::ALL.len(), |tint| tint as usize))
             .collect();
         let task = cx.background_spawn(async move {
-            layout::arrange_grouped(arrangement, count, &links, &groups, &spacing)
+            layout::arrange_grouped(arrangement, count, &links, &related, &groups, &spacing)
         });
         open.layout_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
